@@ -30,7 +30,7 @@
           && !(lib.hasSuffix ".sqlite-wal" path)
           && !(lib.hasSuffix ".sqlite-shm" path);
       };
-      npmDepsHash = "sha256-g71qejW9IqTHv6n3SUwg5J/2wWes8AgY+DmovYPe/Rs=";
+      npmDepsHash = "sha256-CVDu77/xFC5gw3Oboz3smvphZmtgATwMNfpxJNmew2I=";
       inherit nodejs;
       dontNpmBuild = true;
       nativeBuildInputs = [python3 pkg-config removeReferencesTo];
