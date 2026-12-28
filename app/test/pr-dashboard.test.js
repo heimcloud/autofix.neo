@@ -173,3 +173,52 @@ test("PWA manifest, service worker, inbox, PRs, notifications, and decision flow
     assert.match(notifHtml, /@juanuan25/);
   });
 });
+
+test("v2 to v3 migration preserves existing incident columns and creates PR assist tables", async () => {
+  const Database = (await import("better-sqlite3")).default;
+  const { execFileSync } = await import("node:child_process");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "neo-v2-v3-"));
+  const dbFile = path.join(dir, "ops.sqlite");
+  try {
+    const seed = new Database(dbFile);
+    seed.exec(`
+      CREATE TABLE incidents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        report_hash TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL DEFAULT 'open',
+        class TEXT NOT NULL DEFAULT 'unknown',
+        compare_url TEXT,
+        prepared_pr_title TEXT,
+        source TEXT NOT NULL DEFAULT 'telemetry',
+        title TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO incidents (report_hash, status, compare_url, prepared_pr_title, source, title)
+      VALUES ('abc123', 'pr_opened', 'https://github.com/a/b/compare/x', 'fix: test', 'admin', 'My Title');
+      PRAGMA user_version = 2;
+    `);
+    seed.close();
+
+    const out = execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { getDb, getIncident, listPullRequests } from "./lib/db.js";
+         const db = getDb();
+         const inc = getIncident(1);
+         console.log(JSON.stringify({ ver: db.pragma("user_version", { simple: true }), inc, prs: listPullRequests().length }));`,
+      ],
+      { cwd: new URL("..", import.meta.url).pathname, env: { ...process.env, OPS_DB_PATH: dbFile }, encoding: "utf8" },
+    );
+    const parsed = JSON.parse(out.trim());
+    assert.equal(parsed.ver, 3);
+    assert.equal(parsed.inc.compare_url, "https://github.com/a/b/compare/x");
+    assert.equal(parsed.inc.title, "My Title");
+    assert.equal(parsed.inc.source, "admin");
+    assert.equal(parsed.prs, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

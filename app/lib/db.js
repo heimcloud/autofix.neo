@@ -60,6 +60,7 @@ export function getDb() {
   db = new Database(DB_PATH);
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
+  db.pragma("temp_store = MEMORY");
   migrate(db);
   return db;
 }
@@ -84,8 +85,8 @@ function migrate(database) {
       database.exec(createIncidentsSql());
       database.exec(createEventsSql());
       database.exec(createIndexesSql());
-    } else {
-      // Rebuild incidents to widen CHECK constraint (SQLite cannot ALTER CHECK).
+    } else if (version < 2) {
+      // Rebuild incidents to widen CHECK constraint from v1 (SQLite cannot ALTER CHECK).
       database.exec(`
         CREATE TABLE incidents_new (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
