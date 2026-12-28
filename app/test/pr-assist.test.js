@@ -179,7 +179,8 @@ fi
     fakeHermes,
     `#!/usr/bin/env bash
 set -euo pipefail
-prompt="\${@: -1}"
+prompt_file="\${@: -1}"
+prompt="$(cat "$prompt_file")"
 echo "$prompt" >> "${hermesLog}"
 if echo "$prompt" | grep -q "autofix-pr-fix"; then
   git commit --amend -m "docs: update readme greeting" >/dev/null

@@ -285,6 +285,7 @@ export function runHermesSandboxed({
   repoDir,
   cargoTargetDir = process.env.CARGO_TARGET_DIR || "",
   prompt,
+  skill = "",
   maxIterations = 30,
   timeoutMs = 1200_000,
   gitAuthorName = "autofix-bot",
@@ -316,7 +317,21 @@ export function runHermesSandboxed({
     gitAuthorEmail,
   });
 
-  const hermesArgs = ["chat", "-Q", "--max-iterations", String(maxIterations), "-q", prompt];
+  const promptPath = path.join(workHome, "prompt.md");
+  fs.writeFileSync(promptPath, String(prompt || ""), { mode: 0o600 });
+
+  const hermesArgs = [
+    "--yolo",
+    "chat",
+    "-Q",
+    "--source",
+    "tool",
+    "--max-turns",
+    String(maxIterations),
+    ...(skill ? ["-s", skill] : []),
+    "--query-file",
+    promptPath,
+  ];
 
   if (sandbox) {
     if (!isBwrapAvailable(bwrapBin)) {
