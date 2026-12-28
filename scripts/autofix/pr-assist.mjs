@@ -83,6 +83,21 @@ function log(...args) {
   console.log("neo-autofix-pr-assist:", ...args);
 }
 
+/** Make read-only Nix-store copies (e.g. bundled skills) writable before rmSync. */
+function safeRmSync(dir) {
+  if (!dir) return;
+  try {
+    spawnSync("chmod", ["-R", "u+w", dir], { stdio: "ignore", timeout: 15_000 });
+  } catch {
+    /* ignore */
+  }
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    /* ignore */
+  }
+}
+
 /** Call neo-autofix-pr with one REST request JSON on stdin. */
 export function callPrApi(cfg, req) {
   const env = {
@@ -714,7 +729,7 @@ export function assistSinglePr(
 
     return { skipped: "nothing_to_do", repo, pr_number: number };
   } finally {
-    fs.rmSync(scratchDir, { recursive: true, force: true });
+    safeRmSync(scratchDir);
   }
 }
 
@@ -859,7 +874,7 @@ export function runIssueFix(cfg, target, issue, { note = "" } = {}) {
     });
     return { outcome, repo, issue_number: num };
   } finally {
-    fs.rmSync(scratchDir, { recursive: true, force: true });
+    safeRmSync(scratchDir);
   }
 }
 
@@ -974,7 +989,7 @@ export function runWatcher(cfg, target, watcher) {
     });
     return { outcome, watcher_id: watcher.id };
   } finally {
-    fs.rmSync(scratchDir, { recursive: true, force: true });
+    safeRmSync(scratchDir);
   }
 }
 
