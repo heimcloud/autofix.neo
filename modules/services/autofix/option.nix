@@ -124,8 +124,8 @@
                     trustedAuthors = mkOption {
                       type = types.listOf loginType;
                       default = [];
-                      description = "GitHub logins whose pull requests on this repo run checks, AI review, and PR autofix automatically.";
-                      rank = 31;
+                      internal = true;
+                      description = "Optional static trusted PR authors (normally managed with one click in the Autofix PWA inbox).";
                     };
                   };
                 });
@@ -485,8 +485,8 @@
                           trustedAuthors = mkOption {
                             type = types.listOf loginType;
                             default = [];
-                            description = "GitHub logins whose pull requests run automatically without waiting for manual inbox approval. Empty = every PR waits for approval.";
-                            rank = 10;
+                            internal = true;
+                            description = "Optional static trusted PR authors (normally managed with one click in the Autofix PWA inbox).";
                           };
                           pinnedAuthorIds = mkOption {
                             type = types.attrsOf types.ints.positive;

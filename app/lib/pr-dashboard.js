@@ -127,9 +127,6 @@ function renderDecisionCard(d, base, { readOnly }) {
     : readOnly
       ? `<p class="muted">Read-only mode: decision actions disabled.</p>`
       : `<form method="post" action="${base}/decisions/${d.id}/resolve" class="decision-form">
-          <div class="decision-note-row">
-            <input type="text" name="note" placeholder="Optional instruction or note for Hermes…" maxlength="1000" />
-          </div>
           <div class="decision-actions">
             ${defaultOptions
               .map((opt) => {
@@ -138,6 +135,13 @@ function renderDecisionCard(d, base, { readOnly }) {
               })
               .join("")}
           </div>
+          ${
+            d.kind === "pr_untrusted_run"
+              ? ""
+              : `<div class="decision-note-row">
+                  <input type="text" name="note" placeholder="Optional instruction or note for Hermes…" maxlength="1000" />
+                </div>`
+          }
         </form>`;
 
   return `<article class="pwa-card decision-card ${isPending ? "is-pending" : "is-done"}">
@@ -534,8 +538,8 @@ export function registerPrDashboardRoutes(router, { readOnly = false, flash, rea
           <p class="pwa-card-body">Only pull requests from these GitHub logins run CI checks, AI review, and autofix automatically. PRs from everyone else wait in the Inbox for your approval.</p>
           ${
             nixTrusted.length
-              ? `<p class="small"><strong>From server config (Nix):</strong> ${nixTrusted.map((l) => `<span class="badge ok">@${escapeHtml(l)}</span>`).join(" ")}</p>`
-              : `<p class="small muted">No static trusted authors set in server config.</p>`
+              ? `<p class="small"><strong>Static overrides:</strong> ${nixTrusted.map((l) => `<span class="badge ok">@${escapeHtml(l)}</span>`).join(" ")}</p>`
+              : ""
           }
           <div class="trusted-list">
             ${

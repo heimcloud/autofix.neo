@@ -848,8 +848,8 @@ export function runPrAssist(cfg = prAssistConfig()) {
           options: isMismatch
             ? [{ value: "ignore", label: "Ignore", tone: "secondary" }]
             : [
-                { value: "run_once", label: "Run once on this commit", tone: "primary" },
-                { value: "trust_and_run", label: `Trust @${authorLogin} & run`, tone: "secondary" },
+                { value: "trust_and_run", label: `Trust @${authorLogin} & run`, tone: "primary" },
+                { value: "run_once", label: "Run once", tone: "secondary" },
                 { value: "ignore", label: "Ignore", tone: "secondary" },
               ],
           payload: {
