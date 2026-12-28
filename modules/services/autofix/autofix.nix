@@ -64,14 +64,18 @@
       labSkill = ../../../skills/autofix-labtest/SKILL.md;
       prReviewSkill = ../../../skills/autofix-pr-review/SKILL.md;
       prFixSkill = ../../../skills/autofix-pr-fix/SKILL.md;
+      issueFixSkill = ../../../skills/autofix-issue-fix/SKILL.md;
+      maintainerSkill = ../../../skills/autofix-maintainer/SKILL.md;
 
       skillStore = pkgs.runCommand "neo-autofix-skills" {} ''
-        mkdir -p $out/autofix-triage $out/autofix-fix $out/autofix-labtest $out/autofix-pr-review $out/autofix-pr-fix
+        mkdir -p $out/autofix-triage $out/autofix-fix $out/autofix-labtest $out/autofix-pr-review $out/autofix-pr-fix $out/autofix-issue-fix $out/autofix-maintainer
         cp ${triageSkill} $out/autofix-triage/SKILL.md
         cp ${fixSkill} $out/autofix-fix/SKILL.md
         cp ${labSkill} $out/autofix-labtest/SKILL.md
         cp ${prReviewSkill} $out/autofix-pr-review/SKILL.md
         cp ${prFixSkill} $out/autofix-pr-fix/SKILL.md
+        cp ${issueFixSkill} $out/autofix-issue-fix/SKILL.md
+        cp ${maintainerSkill} $out/autofix-maintainer/SKILL.md
       '';
 
       exchangeDirs = map (d: "${opsAppdata}/${d}") [
@@ -268,7 +272,7 @@
                 /nix/store/*-autofix-skills/*) rm -f "$dest" ;;
               esac
             done
-            for name in autofix-triage autofix-fix autofix-labtest autofix-pr-review autofix-pr-fix; do
+            for name in autofix-triage autofix-fix autofix-labtest autofix-pr-review autofix-pr-fix autofix-issue-fix autofix-maintainer; do
               dest="$skills_dir/$name"
               src="${skillStore}/$name"
               if [ -L "$dest" ] || [ -e "$dest" ]; then rm -rf "$dest"; fi

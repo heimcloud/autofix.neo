@@ -28,7 +28,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { loadTargets, findTarget, forkOwner, validRef } from "../../app/lib/targets.js";
+import { loadDynamicRepos, findTarget, forkOwner, validRef } from "../../app/lib/targets.js";
 import { findIdentifierHits, getExtraRedactSlugs } from "../../app/lib/redact.js";
 import { apiBase, readToken } from "./pr-wrapper.mjs";
 
@@ -95,17 +95,12 @@ async function fetchPr(base, token, repo, prNumber) {
 }
 
 export async function handlePush(req, env = process.env) {
-  const targets = loadTargets(env);
+  const targets = loadDynamicRepos(env);
   const repo = String(req?.repo || "");
-  const prNumber = Number(req?.pr_number);
-  const expectedSha = String(req?.expected_head_sha || "");
+  const mode = String(req?.mode || "pr_head");
   const repoDir = String(req?.repo_dir || "");
-  const approved = Boolean(req?.approved);
-
   const target = findTarget(targets, repo);
-  if (!target) return { code: 3, out: { ok: false, refused: true, reason: `repo ${repo} is not a configured target` } };
-  if (!Number.isInteger(prNumber) || prNumber < 1) return { code: 3, out: { ok: false, refused: true, reason: "bad pr_number" } };
-  if (!/^[0-9a-f]{40}$/.test(expectedSha)) return { code: 3, out: { ok: false, refused: true, reason: "bad expected_head_sha" } };
+  if (!target) return { code: 3, out: { ok: false, refused: true, reason: `repo ${repo} is not a configured repository` } };
   if (!repoDir || !fs.existsSync(path.join(repoDir, ".git"))) {
     return { code: 3, out: { ok: false, refused: true, reason: "repo_dir is not a git checkout" } };
   }
@@ -114,6 +109,59 @@ export async function handlePush(req, env = process.env) {
   const tokenFile = env.OPS_PR_TOKEN_FILE || "/run/neo-autofix/github-token";
   const token = readToken(tokenFile);
   if (!token) return { code: 4, out: { ok: false, no_token: true, reason: "GitHub token file missing or unreadable" } };
+
+  // Mode 2: push a new bot branch (autofix/*) for an issue fix or update watcher.
+  if (mode === "new_branch") {
+    const branch = String(req?.branch || "");
+    const baseSha = String(req?.base_sha || "");
+    if (!/^autofix\/[A-Za-z0-9._/-]{2,120}$/.test(branch) || branch.includes("..")) {
+      return { code: 3, out: { ok: false, refused: true, reason: `invalid bot branch name: ${branch}` } };
+    }
+    if (!/^[0-9a-f]{40}$/.test(baseSha)) return { code: 3, out: { ok: false, refused: true, reason: "bad base_sha" } };
+    const headCheck = runGit(repoDir, ["rev-parse", "HEAD"]);
+    const newSha = headCheck.stdout.trim();
+    if (headCheck.status !== 0 || !/^[0-9a-f]{40}$/.test(newSha) || newSha === baseSha) {
+      return { code: 3, out: { ok: false, refused: true, reason: "no new commits to push" } };
+    }
+    const logOut = runGit(repoDir, ["log", "--format=%s%n%b", `${baseSha}..HEAD`]);
+    const diffOut = runGit(repoDir, ["diff", `${baseSha}..HEAD`]);
+    const hits = findIdentifierHits(`${logOut.stdout}\n${diffOut.stdout}`, { knownSlugs: getExtraRedactSlugs() });
+    if (hits.length) {
+      return { code: 3, out: { ok: false, refused: true, reason: `redaction gate blocked push (${hits.length} identifier hit(s))` } };
+    }
+    const pushSlug = target.fork || target.upstream;
+    const pushUrl = env.OPS_AUTOFIX_GITHUB_BASE
+      ? `${env.OPS_AUTOFIX_GITHUB_BASE.replace(/\/+$/, "")}/${pushSlug}.git`
+      : `https://github.com/${pushSlug}.git`;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "neo-pr-push-"));
+    const askpass = path.join(tmpDir, "askpass.sh");
+    const tokenCopy = path.join(tmpDir, "tok");
+    try {
+      fs.writeFileSync(tokenCopy, token + "\n", { mode: 0o600 });
+      fs.writeFileSync(
+        askpass,
+        `#!/bin/sh\ncase "$1" in\n  *Username*|*username*) echo "x-access-token" ;;\n  *) cat "${tokenCopy}" ;;\nesac\n`,
+        { mode: 0o700 },
+      );
+      const push = runGit(repoDir, ["push", "--force-with-lease", pushUrl, `HEAD:refs/heads/${branch}`], {
+        GIT_ASKPASS: askpass,
+        GIT_ASKPASS_REQUIRE: "force",
+      });
+      if (push.status !== 0) {
+        const msg = (push.stderr || push.stdout || push.error || "git push failed").replaceAll(token, "[REDACTED]").slice(0, 400);
+        return { code: 1, out: { ok: false, refused: false, reason: msg } };
+      }
+      return { code: 0, out: { ok: true, pushed_sha: newSha, head_ref: branch, push_repo: pushSlug } };
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  const prNumber = Number(req?.pr_number);
+  const expectedSha = String(req?.expected_head_sha || "");
+  const approved = Boolean(req?.approved);
+  if (!Number.isInteger(prNumber) || prNumber < 1) return { code: 3, out: { ok: false, refused: true, reason: "bad pr_number" } };
+  if (!/^[0-9a-f]{40}$/.test(expectedSha)) return { code: 3, out: { ok: false, refused: true, reason: "bad expected_head_sha" } };
 
   const prRes = await fetchPr(base, token, target.upstream, prNumber);
   if (prRes.status !== 200 || !prRes.data) {

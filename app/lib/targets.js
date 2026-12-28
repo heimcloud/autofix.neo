@@ -213,3 +213,69 @@ export function compareOpts(t) {
   const [, forkRepo] = t.fork.split("/");
   return { upstream: t.upstream, forkOwner: t.fork.split("/")[0], forkRepo, base: t.baseRef || "main" };
 }
+
+/**
+ * Load dynamic repositories managed in the Web UI (<dataDir>/state/repos.json),
+ * merged with static OPS_TARGETS as a fallback. Works for ANY GitHub repo with
+ * or without a fork.
+ */
+export function loadDynamicRepos(env = process.env) {
+  const dataDir = env.OPS_DATA_DIR || "";
+  const file = env.OPS_REPOS_FILE || (dataDir ? path.join(dataDir, "state", "repos.json") : "");
+  const out = [];
+  const seen = new Set();
+
+  if (file) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+      const list = Array.isArray(parsed?.repositories) ? parsed.repositories : Array.isArray(parsed) ? parsed : [];
+      for (const r of list) {
+        const slug = String(r?.slug || r?.upstream || "").trim();
+        if (!isSlug(slug) || seen.has(slug.toLowerCase())) continue;
+        seen.add(slug.toLowerCase());
+        const fork = r.fork_slug && isSlug(r.fork_slug) ? String(r.fork_slug) : r.fork && isSlug(r.fork) ? String(r.fork) : null;
+        out.push({
+          upstream: slug,
+          slug,
+          fork,
+          fork_slug: fork,
+          baseRef: r.base_ref && validRef(r.base_ref) ? String(r.base_ref) : null,
+          enabled: r.enabled !== false && r.enabled !== 0,
+          pr_review: r.pr_review !== false && r.pr_review !== 0,
+          pr_autofix: r.pr_autofix !== false && r.pr_autofix !== 0,
+          issue_autopilot: r.issue_autopilot !== false && r.issue_autopilot !== 0,
+          auto_merge_bot: Boolean(r.auto_merge_bot),
+          auto_merge_human: Boolean(r.auto_merge_human),
+          auto_merge_method: ["rebase", "squash", "merge"].includes(r.auto_merge_method) ? r.auto_merge_method : "rebase",
+          custom_instructions: String(r.custom_instructions || ""),
+          trustedAuthors: [],
+        });
+      }
+    } catch {
+      /* fall through to static targets */
+    }
+  }
+
+  // Only fall back to static OPS_TARGETS when no UI repos file exists yet.
+  if (!out.length) {
+    for (const t of loadTargets(env)) {
+      if (seen.has(t.upstream.toLowerCase())) continue;
+      seen.add(t.upstream.toLowerCase());
+      out.push({
+        ...t,
+        slug: t.upstream,
+        fork_slug: t.fork || null,
+        enabled: true,
+        pr_review: true,
+        pr_autofix: true,
+        issue_autopilot: true,
+        auto_merge_bot: false,
+        auto_merge_human: false,
+        auto_merge_method: "rebase",
+        custom_instructions: "",
+      });
+    }
+  }
+
+  return out;
+}

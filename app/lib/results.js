@@ -14,8 +14,12 @@ import {
   upsertPullRequest,
   markMissingOpenPrsClosed,
   upsertDecision,
+  upsertGithubIssue,
+  markMissingOpenIssuesClosed,
+  updateWatcherRun,
+  listWatchers,
 } from "./db.js";
-import { resultsDir } from "./queue.js";
+import { resultsDir, syncWatchersFile } from "./queue.js";
 import { isRepoAllowed } from "./github.js";
 import { labApprovalSource, stickyApproval, approveProtectedLab } from "./lab-approval.js";
 import { notifyAll } from "./web-push.js";
@@ -241,6 +245,118 @@ function applyPrAssistResult(result) {
   }
 }
 
+function applyIssueSyncResult(result) {
+  const repo = String(result.repo || "");
+  if (!repo) throw new Error("issue_sync_repo_required");
+  const issues = Array.isArray(result.issues) ? result.issues : [];
+  const openNums = [];
+  for (const iss of issues) {
+    upsertGithubIssue({ ...iss, repo });
+    if ((iss.state || "open") === "open") openNums.push(Number(iss.number));
+  }
+  if (result.full_sync) markMissingOpenIssuesClosed(repo, openNums);
+  const decisions = Array.isArray(result.decisions) ? result.decisions : [];
+  for (const d of decisions) {
+    const { decision, created } = upsertDecision({
+      kind: d.kind || "issue_untrusted_run",
+      ref_key: d.ref_key,
+      repo: d.repo || repo,
+      pr_number: d.issue_number != null ? Number(d.issue_number) : null,
+      title: d.title || "Issue decision needed",
+      summary: d.summary || "",
+      options: Array.isArray(d.options) ? d.options : [],
+      payload: d.payload && typeof d.payload === "object" ? d.payload : {},
+    });
+    if (created && decision) {
+      fireNotify({
+        title: decision.title,
+        body: decision.summary || `${repo}#${d.issue_number || ""}`,
+        url: "/admin/inbox",
+        tag: `decision-${decision.id}`,
+      });
+    }
+  }
+}
+
+function applyIssueFixResult(result) {
+  const repo = String(result.repo || "");
+  const number = Number(result.issue_number);
+  if (repo && number) {
+    upsertGithubIssue({
+      repo,
+      number,
+      title: result.title,
+      status: result.status || "pr_opened",
+      linked_pr_number: result.pr_number || null,
+      linked_pr_url: result.pr_url || null,
+      summary: result.summary || "",
+    });
+  }
+  if (result.decision && result.decision.ref_key) {
+    const d = result.decision;
+    const { decision, created } = upsertDecision({
+      kind: d.kind || "issue_decision",
+      ref_key: d.ref_key,
+      repo,
+      pr_number: number || null,
+      title: d.title || `Decision needed on ${repo}#${number}`,
+      summary: d.summary || "",
+      options: Array.isArray(d.options) ? d.options : [],
+      payload: d.payload && typeof d.payload === "object" ? d.payload : {},
+    });
+    if (created && decision) {
+      fireNotify({ title: decision.title, body: decision.summary, url: "/admin/inbox", tag: `decision-${decision.id}` });
+    }
+  } else if (result.notify && result.notify.title) {
+    fireNotify({
+      title: result.notify.title,
+      body: result.notify.body || "",
+      url: result.notify.url || "/admin/prs",
+      tag: result.notify.tag || `issue-${repo}-${number}`,
+    });
+  }
+}
+
+function applyWatcherRunResult(result) {
+  const id = Number(result.watcher_id);
+  if (!id) throw new Error("watcher_id_required");
+  updateWatcherRun(id, {
+    last_run_at: result.finished_at || new Date().toISOString(),
+    last_status: result.status || "up_to_date",
+    last_summary: result.summary || "",
+    last_pr_number: result.pr_number || null,
+    last_pr_url: result.pr_url || null,
+  });
+  try {
+    syncWatchersFile(listWatchers());
+  } catch {
+    /* best effort */
+  }
+  if (result.decision && result.decision.ref_key) {
+    const d = result.decision;
+    const { decision, created } = upsertDecision({
+      kind: d.kind || "watcher_decision",
+      ref_key: d.ref_key,
+      repo: result.repo || null,
+      pr_number: result.pr_number || null,
+      title: d.title || "Watcher needs a decision",
+      summary: d.summary || "",
+      options: Array.isArray(d.options) ? d.options : [],
+      payload: d.payload && typeof d.payload === "object" ? d.payload : {},
+    });
+    if (created && decision) {
+      fireNotify({ title: decision.title, body: decision.summary, url: "/admin/inbox", tag: `decision-${decision.id}` });
+    }
+  } else if (result.notify && result.notify.title) {
+    fireNotify({
+      title: result.notify.title,
+      body: result.notify.body || "",
+      url: result.notify.url || "/admin/repos",
+      tag: result.notify.tag || `watcher-${id}`,
+    });
+  }
+}
+
 export function applyResult(result0) {
   let result = result0;
   const kind = result.kind || "unknown";
@@ -250,6 +366,18 @@ export function applyResult(result0) {
   }
   if (kind === "pr_assist") {
     applyPrAssistResult(result);
+    return;
+  }
+  if (kind === "issue_sync") {
+    applyIssueSyncResult(result);
+    return;
+  }
+  if (kind === "issue_fix") {
+    applyIssueFixResult(result);
+    return;
+  }
+  if (kind === "watcher_run") {
+    applyWatcherRunResult(result);
     return;
   }
 

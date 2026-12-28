@@ -3,12 +3,24 @@
  */
 import fs from "node:fs";
 import express from "express";
-import { getDb, getDbPath, upsertIncident, addIncidentEvent } from "./lib/db.js";
-import { enqueueJob, getForkPushTokenState } from "./lib/queue.js";
+import {
+  getDb,
+  getDbPath,
+  upsertIncident,
+  addIncidentEvent,
+  upsertDecision,
+  seedRepositoriesIfEmpty,
+  listRepositories,
+  listWatchers,
+} from "./lib/db.js";
+import { enqueueJob, getForkPushTokenState, syncReposFile, syncWatchersFile } from "./lib/queue.js";
 import { ingestResultsDir, startResultsIngestLoop } from "./lib/results.js";
 import { createAdminRouter, getAdminConfig } from "./lib/admin.js";
 import { getGithubTokenConfigured, getAllowlist } from "./lib/github.js";
 import { createPublicRouter } from "./lib/public.js";
+import { loadTargets } from "./lib/targets.js";
+import { redactIdentifyingDetails, getExtraRedactSlugs } from "./lib/redact.js";
+import { notifyAll } from "./lib/web-push.js";
 
 const PORT = Number(process.env.PORT || 3000);
 // Ingest secret: OPS_INGEST_SECRET_FILE (a file mounted into the container,
@@ -100,6 +112,49 @@ app.post("/api/incidents", requireIngestSecret, (req, res) => {
   try {
     const body = req.body && typeof req.body === "object" ? req.body : {};
     const { incident, created } = upsertIncident(body);
+    if (created) {
+      try {
+        const extra = getExtraRedactSlugs();
+        const title = redactIdentifyingDetails(
+          String(incident.title || (incident.unit ? `Incident in ${incident.unit}` : `Incident #${incident.id}`)),
+          { knownSlugs: extra },
+        ).slice(0, 120);
+        const excerpt = redactIdentifyingDetails(String(incident.logs_excerpt || ""), { knownSlugs: extra }).slice(0, 2000);
+        const defaultRepo = incident.target_repo || incident.target_hint || listRepositories()[0]?.slug || "";
+        const { decision, created: decCreated } = upsertDecision({
+          kind: "incident_to_issue",
+          ref_key: `incident-report:${incident.id}`,
+          repo: defaultRepo || null,
+          incident_id: incident.id,
+          title: `Approve anonymized report: ${title}`,
+          summary: excerpt.slice(0, 260) || "Incoming incident report anonymized and waiting for your approval to open a GitHub issue.",
+          options: [
+            { value: "create_issue_and_fix", label: "Create GitHub issue & fix", tone: "primary" },
+            { value: "ignore", label: "Dismiss", tone: "secondary" },
+          ],
+          payload: {
+            incident_id: incident.id,
+            issue_title: title,
+            issue_body: excerpt,
+            default_repo: defaultRepo,
+          },
+        });
+        if (decCreated && decision) {
+          Promise.resolve()
+            .then(() =>
+              notifyAll({
+                title: decision.title,
+                body: "Tap to review anonymized report and open a GitHub issue.",
+                url: "/admin/inbox",
+                tag: `decision-${decision.id}`,
+              }),
+            )
+            .catch(() => {});
+        }
+      } catch (err) {
+        console.error("[ingest] incident_to_issue decision failed", err?.message || err);
+      }
+    }
     if (created && ["1", "true", "yes", "on"].includes(String(process.env.OPS_AUTOTRIAGE || "").toLowerCase())) {
       try {
         const { path: jobPath } = enqueueJob("triage", incident, { trigger: "auto" });
@@ -134,8 +189,15 @@ if (ADMIN_ENABLED) {
   app.use(ADMIN_PATH, adminRouter);
 }
 
-// Ensure DB migrates on boot
+// Ensure DB migrates on boot and mirror dynamic repos/watchers to host state files.
 getDb();
+try {
+  seedRepositoriesIfEmpty(loadTargets());
+  syncReposFile(listRepositories());
+  syncWatchersFile(listWatchers());
+} catch (err) {
+  console.warn("[boot] repo/watcher state sync skipped:", err?.message || err);
+}
 
 // Background ingest of worker results (poll + best-effort fs.watch). Same
 // claim-by-rename as the admin page-load path, so no double ingest.

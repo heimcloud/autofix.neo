@@ -10,8 +10,8 @@ import path from "node:path";
 
 const DB_PATH = process.env.OPS_DB_PATH || "/data/ops.sqlite";
 
-/** Schema user_version after autofix statuses + fix_attempts + PR assist / decisions / push. */
-export const SCHEMA_VERSION = 3;
+/** Schema user_version: v2 autofix, v3 PR assist/push, v4 generic repos/watchers/issues. */
+export const SCHEMA_VERSION = 4;
 
 const STATUSES = [
   "open",
@@ -71,6 +71,7 @@ function migrate(database) {
     ensureFixAttempts(database);
     ensureRequestColumns(database);
     ensurePrAssistTables(database);
+    ensureGenericAutomationTables(database);
     return;
   }
 
@@ -147,6 +148,7 @@ function migrate(database) {
     ensureFixAttempts(database);
     ensureRequestColumns(database);
     ensurePrAssistTables(database);
+    ensureGenericAutomationTables(database);
     database.pragma(`user_version = ${SCHEMA_VERSION}`);
   });
   tx();
@@ -905,4 +907,302 @@ export function addTrustedAuthor(login, { github_id = null, added_by = "admin" }
 export function removeTrustedAuthor(login) {
   const clean = String(login || "").trim().toLowerCase();
   getDb().prepare(`DELETE FROM trusted_authors WHERE login = ?`).run(clean);
+}
+
+// ------------------------------------------------ generic repos, watchers, issues (v4)
+
+function ensureGenericAutomationTables(database) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS repositories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slug TEXT NOT NULL UNIQUE,
+      fork_slug TEXT,
+      base_ref TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      pr_review INTEGER NOT NULL DEFAULT 1,
+      pr_autofix INTEGER NOT NULL DEFAULT 1,
+      issue_autopilot INTEGER NOT NULL DEFAULT 1,
+      auto_merge_bot INTEGER NOT NULL DEFAULT 0,
+      auto_merge_human INTEGER NOT NULL DEFAULT 0,
+      auto_merge_method TEXT NOT NULL DEFAULT 'rebase'
+        CHECK (auto_merge_method IN ('rebase', 'squash', 'merge')),
+      custom_instructions TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS watchers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      repo_slug TEXT NOT NULL,
+      name TEXT NOT NULL,
+      schedule TEXT NOT NULL DEFAULT 'daily'
+        CHECK (schedule IN ('daily', 'weekly', 'manual')),
+      prompt TEXT NOT NULL,
+      auto_merge INTEGER NOT NULL DEFAULT 1,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      last_run_at TEXT,
+      last_status TEXT NOT NULL DEFAULT 'idle',
+      last_summary TEXT,
+      last_pr_number INTEGER,
+      last_pr_url TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (repo_slug) REFERENCES repositories(slug) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS github_issues (
+      repo TEXT NOT NULL,
+      number INTEGER NOT NULL,
+      title TEXT NOT NULL DEFAULT '',
+      body TEXT,
+      author_login TEXT NOT NULL DEFAULT '',
+      author_id INTEGER,
+      state TEXT NOT NULL DEFAULT 'open',
+      trusted INTEGER NOT NULL DEFAULT 0,
+      html_url TEXT,
+      labels_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'open',
+      linked_pr_number INTEGER,
+      linked_pr_url TEXT,
+      summary TEXT,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      synced_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (repo, number)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_watchers_repo ON watchers(repo_slug);
+    CREATE INDEX IF NOT EXISTS idx_gh_issues_state ON github_issues(state, updated_at DESC);
+  `);
+}
+
+export function listRepositories() {
+  return getDb().prepare(`SELECT * FROM repositories ORDER BY slug ASC`).all();
+}
+
+export function getRepository(slug) {
+  return getDb().prepare(`SELECT * FROM repositories WHERE lower(slug) = lower(?)`).get(String(slug || "").trim()) || null;
+}
+
+export function upsertRepository(repo) {
+  const database = getDb();
+  const slug = String(repo.slug || "").trim();
+  if (!slug || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(slug)) throw new Error("valid owner/repo slug required");
+  const existing = getRepository(slug);
+  const forkSlug = repo.fork_slug !== undefined ? (String(repo.fork_slug || "").trim() || null) : existing?.fork_slug ?? null;
+  if (forkSlug && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(forkSlug)) throw new Error("invalid fork owner/repo");
+  const baseRef = repo.base_ref !== undefined ? (String(repo.base_ref || "").trim() || null) : existing?.base_ref ?? null;
+  const method = ["rebase", "squash", "merge"].includes(repo.auto_merge_method)
+    ? repo.auto_merge_method
+    : existing?.auto_merge_method || "rebase";
+  const now = new Date().toISOString();
+  database
+    .prepare(
+      `INSERT INTO repositories (
+        slug, fork_slug, base_ref, enabled, pr_review, pr_autofix,
+        issue_autopilot, auto_merge_bot, auto_merge_human, auto_merge_method,
+        custom_instructions, updated_at
+      ) VALUES (
+        @slug, @fork_slug, @base_ref, @enabled, @pr_review, @pr_autofix,
+        @issue_autopilot, @auto_merge_bot, @auto_merge_human, @auto_merge_method,
+        @custom_instructions, @updated_at
+      )
+      ON CONFLICT(slug) DO UPDATE SET
+        fork_slug = excluded.fork_slug,
+        base_ref = excluded.base_ref,
+        enabled = excluded.enabled,
+        pr_review = excluded.pr_review,
+        pr_autofix = excluded.pr_autofix,
+        issue_autopilot = excluded.issue_autopilot,
+        auto_merge_bot = excluded.auto_merge_bot,
+        auto_merge_human = excluded.auto_merge_human,
+        auto_merge_method = excluded.auto_merge_method,
+        custom_instructions = excluded.custom_instructions,
+        updated_at = excluded.updated_at`,
+    )
+    .run({
+      slug: existing ? existing.slug : slug,
+      fork_slug: forkSlug,
+      base_ref: baseRef,
+      enabled: repo.enabled != null ? (repo.enabled ? 1 : 0) : existing?.enabled ?? 1,
+      pr_review: repo.pr_review != null ? (repo.pr_review ? 1 : 0) : existing?.pr_review ?? 1,
+      pr_autofix: repo.pr_autofix != null ? (repo.pr_autofix ? 1 : 0) : existing?.pr_autofix ?? 1,
+      issue_autopilot: repo.issue_autopilot != null ? (repo.issue_autopilot ? 1 : 0) : existing?.issue_autopilot ?? 1,
+      auto_merge_bot: repo.auto_merge_bot != null ? (repo.auto_merge_bot ? 1 : 0) : existing?.auto_merge_bot ?? 0,
+      auto_merge_human: repo.auto_merge_human != null ? (repo.auto_merge_human ? 1 : 0) : existing?.auto_merge_human ?? 0,
+      auto_merge_method: method,
+      custom_instructions: repo.custom_instructions !== undefined ? String(repo.custom_instructions || "").slice(0, 4000) : existing?.custom_instructions ?? "",
+      updated_at: now,
+    });
+  return getRepository(slug);
+}
+
+export function deleteRepository(slug) {
+  getDb().prepare(`DELETE FROM repositories WHERE lower(slug) = lower(?)`).run(String(slug || "").trim());
+}
+
+/** Seed repositories table from legacy OPS_TARGETS once if completely empty. */
+export function seedRepositoriesIfEmpty(targets) {
+  const existing = listRepositories();
+  if (existing.length > 0 || !Array.isArray(targets) || !targets.length) return existing;
+  for (const t of targets) {
+    if (!t?.upstream) continue;
+    try {
+      upsertRepository({
+        slug: t.upstream,
+        fork_slug: t.fork || null,
+        base_ref: t.baseRef || null,
+        enabled: true,
+        pr_review: true,
+        pr_autofix: true,
+        issue_autopilot: true,
+        auto_merge_bot: false,
+      });
+    } catch {
+      /* ignore bad seed */
+    }
+  }
+  return listRepositories();
+}
+
+export function listWatchers(repoSlug = null) {
+  const database = getDb();
+  if (repoSlug) {
+    return database.prepare(`SELECT * FROM watchers WHERE lower(repo_slug) = lower(?) ORDER BY id ASC`).all(String(repoSlug));
+  }
+  return database.prepare(`SELECT * FROM watchers ORDER BY repo_slug ASC, id ASC`).all();
+}
+
+export function getWatcher(id) {
+  return getDb().prepare(`SELECT * FROM watchers WHERE id = ?`).get(Number(id)) || null;
+}
+
+export function createWatcher({ repo_slug, name, schedule = "daily", prompt, auto_merge = true, enabled = true }) {
+  const database = getDb();
+  const repo = getRepository(repo_slug);
+  if (!repo) throw new Error(`repository ${repo_slug} not found`);
+  const cleanName = String(name || "").trim().slice(0, 120);
+  const cleanPrompt = String(prompt || "").trim().slice(0, 4000);
+  if (!cleanName || !cleanPrompt) throw new Error("watcher name and instructions are required");
+  const sched = ["daily", "weekly", "manual"].includes(schedule) ? schedule : "daily";
+  const info = database
+    .prepare(
+      `INSERT INTO watchers (repo_slug, name, schedule, prompt, auto_merge, enabled)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    )
+    .run(repo.slug, cleanName, sched, cleanPrompt, auto_merge ? 1 : 0, enabled ? 1 : 0);
+  return getWatcher(info.lastInsertRowid);
+}
+
+export function updateWatcherRun(id, patch = {}) {
+  const cur = getWatcher(id);
+  if (!cur) return null;
+  const now = new Date().toISOString();
+  getDb()
+    .prepare(
+      `UPDATE watchers SET
+        last_run_at = COALESCE(?, last_run_at),
+        last_status = COALESCE(?, last_status),
+        last_summary = COALESCE(?, last_summary),
+        last_pr_number = COALESCE(?, last_pr_number),
+        last_pr_url = COALESCE(?, last_pr_url),
+        enabled = COALESCE(?, enabled),
+        auto_merge = COALESCE(?, auto_merge),
+        updated_at = ?
+       WHERE id = ?`,
+    )
+    .run(
+      patch.last_run_at ?? null,
+      patch.last_status ?? null,
+      patch.last_summary ?? null,
+      patch.last_pr_number != null ? Number(patch.last_pr_number) : null,
+      patch.last_pr_url ?? null,
+      patch.enabled != null ? (patch.enabled ? 1 : 0) : null,
+      patch.auto_merge != null ? (patch.auto_merge ? 1 : 0) : null,
+      now,
+      Number(id),
+    );
+  return getWatcher(id);
+}
+
+export function deleteWatcher(id) {
+  getDb().prepare(`DELETE FROM watchers WHERE id = ?`).run(Number(id));
+}
+
+export function upsertGithubIssue(issue) {
+  const database = getDb();
+  const repo = String(issue.repo || "").trim();
+  const number = Number(issue.number);
+  if (!repo || !number) throw new Error("repo and number required");
+  const existing = database.prepare(`SELECT * FROM github_issues WHERE repo = ? AND number = ?`).get(repo, number);
+  const now = new Date().toISOString();
+  database
+    .prepare(
+      `INSERT INTO github_issues (
+        repo, number, title, body, author_login, author_id, state, trusted,
+        html_url, labels_json, status, linked_pr_number, linked_pr_url, summary,
+        updated_at, synced_at
+      ) VALUES (
+        @repo, @number, @title, @body, @author_login, @author_id, @state, @trusted,
+        @html_url, @labels_json, @status, @linked_pr_number, @linked_pr_url, @summary,
+        @updated_at, @synced_at
+      )
+      ON CONFLICT(repo, number) DO UPDATE SET
+        title = excluded.title,
+        body = excluded.body,
+        author_login = excluded.author_login,
+        author_id = COALESCE(excluded.author_id, github_issues.author_id),
+        state = excluded.state,
+        trusted = excluded.trusted,
+        html_url = excluded.html_url,
+        labels_json = excluded.labels_json,
+        status = COALESCE(NULLIF(excluded.status, ''), github_issues.status),
+        linked_pr_number = COALESCE(excluded.linked_pr_number, github_issues.linked_pr_number),
+        linked_pr_url = COALESCE(excluded.linked_pr_url, github_issues.linked_pr_url),
+        summary = COALESCE(excluded.summary, github_issues.summary),
+        updated_at = excluded.updated_at,
+        synced_at = excluded.synced_at`,
+    )
+    .run({
+      repo,
+      number,
+      title: String(issue.title ?? existing?.title ?? ""),
+      body: issue.body !== undefined ? issue.body : existing?.body ?? null,
+      author_login: String(issue.author_login ?? existing?.author_login ?? ""),
+      author_id: issue.author_id != null ? Number(issue.author_id) : existing?.author_id ?? null,
+      state: String(issue.state ?? existing?.state ?? "open"),
+      trusted: issue.trusted != null ? (issue.trusted ? 1 : 0) : existing?.trusted ?? 0,
+      html_url: issue.html_url ?? existing?.html_url ?? null,
+      labels_json: issue.labels ? JSON.stringify(issue.labels) : existing?.labels_json ?? "[]",
+      status: issue.status ?? existing?.status ?? "open",
+      linked_pr_number: issue.linked_pr_number ?? existing?.linked_pr_number ?? null,
+      linked_pr_url: issue.linked_pr_url ?? existing?.linked_pr_url ?? null,
+      summary: issue.summary ?? existing?.summary ?? null,
+      updated_at: issue.updated_at || now,
+      synced_at: now,
+    });
+  return getGithubIssue(repo, number);
+}
+
+export function getGithubIssue(repo, number) {
+  return getDb().prepare(`SELECT * FROM github_issues WHERE repo = ? AND number = ?`).get(String(repo || ""), Number(number)) || null;
+}
+
+export function listGithubIssues({ state = "open", limit = 100 } = {}) {
+  const database = getDb();
+  if (state === "all") {
+    return database.prepare(`SELECT * FROM github_issues ORDER BY state = 'open' DESC, updated_at DESC LIMIT ?`).all(limit);
+  }
+  return database.prepare(`SELECT * FROM github_issues WHERE state = ? ORDER BY updated_at DESC LIMIT ?`).all(state, limit);
+}
+
+export function markMissingOpenIssuesClosed(repo, openNumbers) {
+  const database = getDb();
+  const keep = new Set((openNumbers || []).map(Number));
+  const current = database.prepare(`SELECT number FROM github_issues WHERE repo = ? AND state = 'open'`).all(repo);
+  const now = new Date().toISOString();
+  for (const row of current) {
+    if (!keep.has(Number(row.number))) {
+      database.prepare(`UPDATE github_issues SET state = 'closed', status = 'closed', synced_at = ? WHERE repo = ? AND number = ?`).run(now, repo, row.number);
+    }
+  }
 }

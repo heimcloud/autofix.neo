@@ -45,12 +45,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadTargets, findTarget, forkOwner, validRef, LOGIN_RE } from "../../app/lib/targets.js";
+import { loadTargets, loadDynamicRepos, findTarget, forkOwner, validRef, LOGIN_RE } from "../../app/lib/targets.js";
 import { findIdentifierHits, getExtraRedactSlugs } from "../../app/lib/redact.js";
 
 export const CODEOWNERS_PATHS = ["CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"];
-export const BRANCH_RE = /^(fix|ops)\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/;
-export const ASSIST_MARKERS = ["<!-- neo-ai-review -->", "<!-- neo-pr-autofix -->"];
+export const BRANCH_RE = /^(fix|ops|autofix)\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/;
+export const ASSIST_MARKERS = ["<!-- neo-ai-review -->", "<!-- neo-pr-autofix -->", "<!-- neo-watcher -->", "<!-- neo-issue-fix -->"];
 const MAX_BODY = 60000;
 
 function hasAssistMarker(text) {
@@ -109,7 +109,7 @@ function checkPaging(q) {
  * Pure policy check. Returns {kind, target, number?, needsOwnership, query}
  * or throws Refused. The caller performs the ownership GET when asked.
  */
-export function checkRequest(req, { targets = loadTargets() } = {}) {
+export function checkRequest(req, { targets = loadTargets(), prAssist = false } = {}) {
   if (!req || typeof req !== "object") refuse("request must be a JSON object");
   const method = String(req.method || "").toUpperCase();
   const full = String(req.path || "");
@@ -178,17 +178,34 @@ export function checkRequest(req, { targets = loadTargets() } = {}) {
     if (method === "POST") {
       if (qs) refuse("no query on create");
       allowOnlyKeys(body, ["title", "body", "head", "base", "draft", "maintainer_can_modify", "head_repo"], "create pull");
-      const hm = /^([A-Za-z0-9-]+):(.+)$/.exec(String(body.head || ""));
-      if (!hm || hm[1] !== ownerOf(target.fork) || !validBranch(hm[2])) refuse("head must be <fork owner>:<fix/*|ops/*> of the configured fork");
-      if (body.head_repo != null && body.head_repo !== target.fork && body.head_repo !== target.fork.split("/")[1]) refuse("head_repo must be the configured fork");
-      if (target.fork.split("/")[1] !== target.upstream.split("/")[1] && body.head_repo == null) refuse("head_repo required: the fork name differs from the upstream");
-      if (!target.baseRef) refuse("base ref of the target is not resolved yet");
-      if (body.base !== target.baseRef) refuse(`base must be ${target.baseRef}`);
+      const rawHead = String(body.head || "");
+      const hm = /^([A-Za-z0-9-]+):(.+)$/.exec(rawHead);
+      let branch = "";
+      if (hm) {
+        const forkMatch = target.fork && hm[1].toLowerCase() === ownerOf(target.fork).toLowerCase();
+        const sameRepoMatch = prAssist && hm[1].toLowerCase() === ownerOf(target.upstream).toLowerCase();
+        if (!forkMatch && !sameRepoMatch) {
+          refuse("head must be <fork owner>:<fix/*|ops/*|autofix/*> of the configured fork");
+        }
+        if (!validBranch(hm[2])) refuse("head must be <fork owner>:<fix/*|ops/*|autofix/*>");
+        branch = hm[2];
+        if (forkMatch) {
+          if (body.head_repo != null && body.head_repo !== target.fork && body.head_repo !== target.fork.split("/")[1]) refuse("head_repo must be the configured fork");
+          if (target.fork.split("/")[1] !== target.upstream.split("/")[1] && body.head_repo == null) refuse("head_repo required: the fork name differs from the upstream");
+        }
+      } else if (prAssist && validBranch(rawHead) && !target.fork) {
+        branch = rawHead;
+      } else {
+        refuse("head must be <fork owner>:<fix/*|ops/*|autofix/*> of the configured fork");
+      }
+      const allowedBase = target.baseRef || (prAssist && validRef(String(body.base || "")) ? String(body.base) : null);
+      if (!allowedBase) refuse("base ref of the target is not resolved yet");
+      if (target.baseRef && body.base !== target.baseRef) refuse(`base must be ${target.baseRef}`);
       if (body.draft != null && typeof body.draft !== "boolean") refuse("draft must be a boolean");
       if (body.maintainer_can_modify != null && body.maintainer_can_modify !== false) refuse("maintainer_can_modify must be false");
       checkText(body.title, "title", 256);
       checkText(body.body ?? "", "body");
-      return { kind: "create_pull", target, branch: hm[2] };
+      return { kind: "create_pull", target, branch };
     }
     refuse(`${method} /pulls is not allowed`);
   }
@@ -207,6 +224,34 @@ export function checkRequest(req, { targets = loadTargets() } = {}) {
       return { kind: "update_pull", target, number, needsOwnership: "bot" };
     }
     refuse(`${method} /pulls/N is not allowed`);
+  }
+  if ((r = /^\/issues$/.exec(rest))) {
+    if (method === "GET") {
+      const q = parseQuery(qs, ["state", "labels", ...PAGING]);
+      checkPaging(q);
+      if (q.state != null && !["open", "closed", "all"].includes(q.state)) refuse("bad state");
+      return { kind: "list_issues", target, query: q };
+    }
+    if (method === "POST") {
+      if (qs) refuse("no query on create issue");
+      allowOnlyKeys(body, ["title", "body", "labels"], "create issue");
+      checkText(body.title, "title", 256);
+      checkText(body.body ?? "", "body");
+      if (body.labels != null && (!Array.isArray(body.labels) || body.labels.length > 10)) refuse("bad labels");
+      return { kind: "create_issue", target, needsAssist: true };
+    }
+    refuse(`${method} /issues is not allowed`);
+  }
+  if ((r = /^\/pulls\/([1-9]\d{0,8})\/merge$/.exec(rest))) {
+    if (!prAssist) refuse("merge is not allowed");
+    if (method !== "PUT") refuse(`${method} /pulls/N/merge is not allowed`);
+    if (qs) refuse("no query on merge");
+    allowOnlyKeys(body, ["sha", "merge_method", "commit_title", "commit_message"], "merge pull");
+    if (!/^[0-9a-f]{40}$/.test(String(body.sha || ""))) refuse("merge requires exact 40-hex sha");
+    if (body.merge_method != null && !["rebase", "squash", "merge"].includes(body.merge_method)) refuse("bad merge_method");
+    if (body.commit_title != null) checkText(body.commit_title, "commit_title", 256);
+    if (body.commit_message != null) checkText(body.commit_message, "commit_message", 5000);
+    return { kind: "merge_pull", target, number: Number(r[1]), needsAssist: true };
   }
   if ((r = /^\/issues\/([1-9]\d{0,8})\/comments$/.exec(rest))) {
     const number = Number(r[1]);
@@ -397,9 +442,13 @@ export async function checkMode(env = process.env) {
 }
 
 export async function handle(req, env = process.env) {
-  const targets = loadTargets(env);
+  const prAssistOn = ["1", "true", "yes", "on"].includes(String(env.OPS_PR_ASSIST || "").toLowerCase());
+  const targets = prAssistOn ? loadDynamicRepos(env) : loadTargets(env);
   const botLogin = env.OPS_PR_BOT_LOGIN || forkOwner(targets);
-  const ck = checkRequest(req, { targets });
+  const ck = checkRequest(req, { targets, prAssist: prAssistOn });
+  if (ck.needsAssist && !prAssistOn) {
+    return { code: 3, out: { ok: false, refused: true, reason: `${ck.kind} requires OPS_PR_ASSIST=1` } };
+  }
   const base = apiBase(env);
   const tokenFile = env.OPS_PR_TOKEN_FILE || "/run/neo-autofix/github-token";
   const token = readToken(tokenFile);
@@ -434,7 +483,6 @@ export async function handle(req, env = process.env) {
   // Read-only PR assist fallback: if the bot PAT expired (HTTP 401), retry public GETs
   // unauthenticated and flag token_error so the dashboard warns the operator while still
   // syncing open PRs and CI check status.
-  const prAssistOn = ["1", "true", "yes", "on"].includes(String(env.OPS_PR_ASSIST || "").toLowerCase());
   if (prAssistOn && method === "GET" && !ck.needsOwnership && r.status === 401) {
     const pub = await call(base, null, "GET", String(req.path));
     if (pub.status >= 200 && pub.status < 300) {

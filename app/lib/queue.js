@@ -529,26 +529,44 @@ export function enqueueAdoptPrJob(incident, prNumber) {
 }
 
 /**
- * Enqueue a manual or decision-driven PR assist job (review / autofix / sync)
+ * Enqueue a manual or decision-driven PR / issue / watcher automation job
  * into <dataDir>/queue/pr-assist/.
  */
-export function enqueuePrAssistJob({ repo, pr_number, action, head_sha = "", decision_id = null, choice = "", note = "", approved = false }) {
+export function enqueuePrAssistJob({
+  repo = "",
+  pr_number = null,
+  issue_number = null,
+  watcher_id = null,
+  action,
+  head_sha = "",
+  decision_id = null,
+  choice = "",
+  note = "",
+  approved = false,
+  payload = null,
+}) {
   const cleanRepo = String(repo || "").trim();
-  const n = Number(pr_number);
-  if (action !== "sync" && (!cleanRepo || !Number.isInteger(n) || n < 1)) {
+  const n = pr_number != null && pr_number !== "" ? Number(pr_number) : null;
+  const inum = issue_number != null && issue_number !== "" ? Number(issue_number) : null;
+  const wid = watcher_id != null && watcher_id !== "" ? Number(watcher_id) : null;
+  const noPrRequired = ["sync", "run_watcher", "create_issue_and_fix", "fix_issue"].includes(action);
+  if (!noPrRequired && (!cleanRepo || !Number.isInteger(n) || n < 1)) {
     throw new QueueError("bad_pr_job", "repo and pr_number are required");
   }
   const job = {
-    job_version: 1,
+    job_version: 2,
     kind: "pr-assist",
     action: String(action || "review"),
     repo: cleanRepo,
     pr_number: Number.isInteger(n) ? n : null,
+    issue_number: Number.isInteger(inum) ? inum : null,
+    watcher_id: Number.isInteger(wid) ? wid : null,
     head_sha: String(head_sha || ""),
     decision_id: decision_id != null ? Number(decision_id) : null,
     choice: String(choice || ""),
     note: String(note || "").slice(0, 2000),
     approved: Boolean(approved),
+    payload: payload && typeof payload === "object" ? payload : undefined,
     enqueued_at: new Date().toISOString(),
     enqueued_by: "admin",
   };
@@ -556,7 +574,7 @@ export function enqueuePrAssistJob({ repo, pr_number, action, head_sha = "", dec
   ensureDir(dir);
   const ts = new Date().toISOString().replace(/[:.]/g, "-");
   const slug = cleanRepo.replace(/[^A-Za-z0-9_-]/g, "_") || "all";
-  const dest = path.join(dir, `pr-${slug}-${n || 0}-${ts}.json`);
+  const dest = path.join(dir, `job-${slug}-${n || inum || wid || 0}-${ts}.json`);
   const tmp = `${dest}.tmp-${process.pid}`;
   fs.writeFileSync(tmp, JSON.stringify(job, null, 2), { mode: 0o660 });
   fs.renameSync(tmp, dest);
@@ -577,6 +595,58 @@ export function syncTrustedAuthorsFile(authors) {
     authors: (authors || []).map((a) => ({
       login: String(a.login || "").toLowerCase(),
       github_id: a.github_id != null ? Number(a.github_id) : null,
+    })),
+  };
+  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", { mode: 0o660 });
+  fs.renameSync(tmp, dest);
+  return dest;
+}
+
+/** Mirror UI-managed repositories into <dataDir>/state/repos.json for the host worker. */
+export function syncReposFile(repos) {
+  const dir = path.join(getDataDir(), "state");
+  ensureDir(dir);
+  const dest = path.join(dir, "repos.json");
+  const tmp = `${dest}.tmp-${process.pid}`;
+  const payload = {
+    updated_at: new Date().toISOString(),
+    repositories: (repos || []).map((r) => ({
+      slug: r.slug,
+      fork_slug: r.fork_slug || null,
+      base_ref: r.base_ref || null,
+      enabled: Boolean(r.enabled),
+      pr_review: Boolean(r.pr_review),
+      pr_autofix: Boolean(r.pr_autofix),
+      issue_autopilot: Boolean(r.issue_autopilot),
+      auto_merge_bot: Boolean(r.auto_merge_bot),
+      auto_merge_human: Boolean(r.auto_merge_human),
+      auto_merge_method: r.auto_merge_method || "rebase",
+      custom_instructions: r.custom_instructions || "",
+    })),
+  };
+  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", { mode: 0o660 });
+  fs.renameSync(tmp, dest);
+  return dest;
+}
+
+/** Mirror UI-managed watchers into <dataDir>/state/watchers.json for the host worker. */
+export function syncWatchersFile(watchers) {
+  const dir = path.join(getDataDir(), "state");
+  ensureDir(dir);
+  const dest = path.join(dir, "watchers.json");
+  const tmp = `${dest}.tmp-${process.pid}`;
+  const payload = {
+    updated_at: new Date().toISOString(),
+    watchers: (watchers || []).map((w) => ({
+      id: Number(w.id),
+      repo_slug: w.repo_slug,
+      name: w.name,
+      schedule: w.schedule,
+      prompt: w.prompt,
+      auto_merge: Boolean(w.auto_merge),
+      enabled: Boolean(w.enabled),
+      last_run_at: w.last_run_at || null,
+      last_status: w.last_status || "idle",
     })),
   };
   fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", { mode: 0o660 });
