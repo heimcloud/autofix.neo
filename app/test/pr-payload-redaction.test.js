@@ -146,3 +146,23 @@ test("OPS_REDACT_EXTRA_SLUGS merges into PR payload redaction", () => {
   delete process.env.OPS_REDACT_EXTRA_SLUGS;
 });
 
+test("redactIdentifyingDetails preserves code filenames and flake attr paths while redacting real FQDNs", () => {
+  const input = [
+    "Edited docs/design/monitoring.md and tools/ci/commits.sh",
+    "Checked nix/services/monitoring/app-down-check.nix and Cargo.toml and pr-assist.test.js",
+    "Verified nix build .#checks.x86_64-linux.app-down-dedup",
+    "Secret hosts: ops.example.ch, sub.private.sh, https://mybox.sh/api",
+  ].join("\n");
+
+  const clean = redactIdentifyingDetails(input);
+  assert.match(clean, /docs\/design\/monitoring\.md/);
+  assert.match(clean, /tools\/ci\/commits\.sh/);
+  assert.match(clean, /nix\/services\/monitoring\/app-down-check\.nix/);
+  assert.match(clean, /Cargo\.toml/);
+  assert.match(clean, /pr-assist\.test\.js/);
+  assert.match(clean, /checks\.x86_64-linux\.app-down-dedup/);
+  assert.equal(clean.includes("ops.example.ch"), false, clean);
+  assert.equal(clean.includes("sub.private.sh"), false, clean);
+  assert.equal(clean.includes("mybox.sh"), false, clean);
+});
+

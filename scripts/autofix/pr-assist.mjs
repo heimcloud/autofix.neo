@@ -267,7 +267,7 @@ export function summarizeChecks(checkRuns) {
 export function runLocalCommitCheck(repoDir, baseRef) {
   const script = path.join(repoDir, "tools", "ci", "commits.sh");
   if (!fs.existsSync(script)) return { present: false, ok: true, output: "" };
-  const r = spawnSync("bash", [script, `origin/${baseRef}`], {
+  const r = spawnSync("bash", [script, `origin/${baseRef}..HEAD`], {
     cwd: repoDir,
     encoding: "utf8",
     timeout: 60_000,
@@ -398,7 +398,9 @@ function postOrUpdateComment(cfg, repo, number, marker, bodyText, knownCommentId
   if (created.ok && created.status >= 200 && created.status < 300) {
     return { ok: true, comment_id: Number(created.data?.id || 0) || null, updated: false };
   }
-  return { ok: false, reason: created.reason || created.error || `HTTP ${created.status}` };
+  const reason = created.reason || created.error || created.data?.message || `HTTP ${created.status}`;
+  log(`comment post failed on ${repo}#${number}: ${reason}`);
+  return { ok: false, reason };
 }
 
 function buildReviewPrompt({ target, pr, baseRef, commitCheck, checksSummary, decisionContext }) {
@@ -535,7 +537,8 @@ export function assistSinglePr(
         gitAuthorEmail,
       });
       const parsed = parseHermesJson(hr.stdout);
-      const outcome = String(parsed?.outcome || (hr.error === "sandbox_unavailable" ? "error" : "comment_only"));
+      const hermesFailed = Boolean(hr.error || (hr.status != null && hr.status !== 0));
+      const outcome = String(parsed?.outcome || (hermesFailed ? "error" : "comment_only"));
       state.autofix_attempts += 1;
       if (!state.autofixed_shas.includes(headSha)) state.autofixed_shas.push(headSha);
 
@@ -669,8 +672,9 @@ export function assistSinglePr(
         gitAuthorEmail,
       });
       const parsed = parseHermesJson(hr.stdout);
-      const verdict = String(parsed?.verdict || (hr.error ? "error" : "comment"));
-      const summary = String(parsed?.summary || (hr.error ? `Review error: ${hr.stderr || hr.error}` : "AI review completed")).slice(0, 500);
+      const hermesFailed = Boolean(hr.error || (hr.status != null && hr.status !== 0));
+      const verdict = String(parsed?.verdict || (hermesFailed ? "error" : "comment"));
+      const summary = String(parsed?.summary || (hermesFailed ? `Review error: ${hr.stderr || hr.error || `exit ${hr.status}`}` : "AI review completed")).slice(0, 500);
       const markdown = String(parsed?.markdown || parsed?.summary || "").trim();
 
       let commentId = state.review_comment_id;
@@ -809,7 +813,8 @@ export function runIssueFix(cfg, target, issue, { note = "" } = {}) {
       skillNames: ["autofix-issue-fix", "autofix-pr-fix"],
     });
     const parsed = parseHermesJson(hr.stdout);
-    const outcome = String(parsed?.outcome || (hr.error ? "error" : "cannot_fix"));
+    const hermesFailed = Boolean(hr.error || (hr.status != null && hr.status !== 0));
+    const outcome = String(parsed?.outcome || (hermesFailed ? "error" : "cannot_fix"));
 
     if (outcome === "needs_decision" && parsed?.decision) {
       writeResultFile(cfg, `issue-fix-${num}`, {
@@ -921,7 +926,8 @@ export function runWatcher(cfg, target, watcher) {
       skillNames: ["autofix-maintainer", "autofix-pr-fix"],
     });
     const parsed = parseHermesJson(hr.stdout);
-    const outcome = String(parsed?.outcome || (hr.error ? "error" : "up_to_date"));
+    const hermesFailed = Boolean(hr.error || (hr.status != null && hr.status !== 0));
+    const outcome = String(parsed?.outcome || (hermesFailed ? "error" : "up_to_date"));
 
     if (outcome === "needs_decision" && parsed?.decision) {
       writeResultFile(cfg, `watcher-${watcher.id}`, {

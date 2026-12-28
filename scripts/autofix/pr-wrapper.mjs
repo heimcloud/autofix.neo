@@ -172,7 +172,7 @@ export function checkRequest(req, { targets = loadTargets(), prAssist = false } 
       // Discovery: open PRs of the upstream (read-only; the worker filters by fork head).
       if (q.head == null && q.state === "open") return { kind: "list_open_pulls", target, query: q };
       const hm = /^([A-Za-z0-9-]+):(.+)$/.exec(q.head || "");
-      if (!hm || hm[1].toLowerCase() !== ownerOf(target.fork).toLowerCase() || !validBranch(hm[2])) refuse("pull list needs head=<fork owner>:<fix/*|ops/*> (or state=open)");
+      if (!hm || !target.fork || hm[1].toLowerCase() !== ownerOf(target.fork).toLowerCase() || !validBranch(hm[2])) refuse("pull list needs head=<fork owner>:<fix/*|ops/*> (or state=open)");
       return { kind: "list_pulls", target, query: q };
     }
     if (method === "POST") {
@@ -305,9 +305,10 @@ export function checkRequest(req, { targets = loadTargets(), prAssist = false } 
 export function isForkPull(pr, target) {
   return Boolean(
     pr &&
+      target?.fork &&
       pr.head &&
       pr.head.repo &&
-      String(pr.head.repo.full_name || "").toLowerCase() === target.fork.toLowerCase() &&
+      String(pr.head.repo.full_name || "").toLowerCase() === String(target.fork).toLowerCase() &&
       validBranch(pr.head.ref) &&
       pr.base &&
       pr.base.repo &&

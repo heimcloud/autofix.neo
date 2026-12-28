@@ -119,9 +119,10 @@ export function parseTargets(raw, { baseRefs = {} } = {}) {
   return out;
 }
 
-/** Owner of the forks (= the bot account), or "" without targets. */
+/** Owner of the forks (= the bot account), or "" without forked targets. */
 export function forkOwner(targets) {
-  return targets && targets.length ? ownerOfSlug(targets[0].fork) : "";
+  const withFork = Array.isArray(targets) ? targets.find((t) => t && t.fork) : null;
+  return withFork ? ownerOfSlug(withFork.fork) : "";
 }
 
 /** Rendered by the ops module on the host (interactive checks without the unit env). */
@@ -166,7 +167,7 @@ export function findTarget(targets, slug) {
 /** Target whose fork is this slug, or null. */
 export function findTargetByFork(targets, fork) {
   const s = String(fork || "").trim().toLowerCase();
-  return targets.find((t) => t.fork.toLowerCase() === s) || null;
+  return targets.find((t) => t.fork && t.fork.toLowerCase() === s) || null;
 }
 
 function unitMatches(pattern, unit) {

@@ -12,7 +12,7 @@ import {
   buildBwrapArgs,
   runHermesSandboxed,
 } from "../../scripts/autofix/sandbox.mjs";
-import { checkRequest } from "../../scripts/autofix/pr-wrapper.mjs";
+import { checkRequest, isForkPull } from "../../scripts/autofix/pr-wrapper.mjs";
 import { prAssistConfig, runPrAssist, REVIEW_MARKER, AUTOFIX_MARKER } from "../../scripts/autofix/pr-assist.mjs";
 
 function git(cwd, args, env = {}) {
@@ -122,6 +122,13 @@ test("pr-wrapper allows check-runs, commits, files, and PR assist comments with 
   assert.throws(
     () => checkRequest({ method: "PATCH", path: "/repos/madebydamo/neo/issues/comments/99", body: { body: "No marker" } }, { targets }),
     /marker/,
+  );
+
+  // Direct-push repo (fork: null) does not crash isForkPull
+  const directTarget = { upstream: "madebydamo/neo", fork: null, baseRef: "dev" };
+  assert.equal(
+    isForkPull({ head: { ref: "autofix/issue-41", repo: { full_name: "madebydamo/neo" } }, base: { repo: { full_name: "madebydamo/neo" } } }, directTarget),
+    false,
   );
 });
 

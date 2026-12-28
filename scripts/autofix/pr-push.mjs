@@ -169,7 +169,10 @@ export async function handlePush(req, env = process.env) {
   }
   const pr = prRes.data;
   if (pr.state !== "open") return { code: 3, out: { ok: false, refused: true, reason: `PR #${prNumber} is ${pr.state}` } };
-  if (pr.maintainer_can_modify !== true) {
+  const sameRepo =
+    String(pr.head?.repo?.full_name || "").toLowerCase() ===
+    String(pr.base?.repo?.full_name || "").toLowerCase();
+  if (!sameRepo && pr.maintainer_can_modify !== true) {
     return { code: 3, out: { ok: false, refused: true, reason: "PR has maintainer_can_modify=false (cannot push to contributor branch)" } };
   }
   if (String(pr.head?.sha || "") !== expectedSha) {

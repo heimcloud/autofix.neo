@@ -39,7 +39,24 @@ const URL_LIKE =
   /\b(?:github:[^\s`'"]+|git\+https:\/\/[^\s`'"]+|git\+ssh:\/\/[^\s`'"]+|https?:\/\/[^\s`'"]+)/gi;
 
 const FQDN =
-  /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}\b/gi;
+  /(?<![A-Za-z0-9_-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}(?![A-Za-z0-9_-])/gi;
+
+/** File extensions that are NOT ICANN TLDs (never real hostnames). */
+const NON_TLD_FILE_EXTS = new Set([
+  "nix", "js", "mjs", "cjs", "ts", "tsx", "jsx", "toml", "yaml", "yml",
+  "json", "lock", "hbs", "css", "scss", "sass", "less", "html", "htm",
+  "txt", "conf", "cfg", "ini", "env", "sql", "sqlite", "service", "timer",
+  "path", "target", "socket", "mount", "diff", "patch", "log", "svg",
+  "png", "jpg", "jpeg", "webp", "gif", "ico", "pdf", "wasm", "tar", "gz",
+  "xz", "zst", "rb", "go", "cpp", "hpp", "java", "kt", "swift", "zig",
+  "lua", "elm", "ex", "exs", "erl", "hs", "ml", "mli", "clj", "scala",
+  "php", "vue", "svelte", "astro", "proto", "graphql", "gql", "tf",
+  "tfvars", "hcl", "age", "sops", "csv", "xml", "bak", "tmp", "pem",
+  "crt", "key", "pub",
+]);
+
+/** Common source extensions that collide with rare 2-letter ccTLDs. */
+const AMBIGUOUS_CODE_EXTS = new Set(["md", "sh", "rs", "py", "pl", "cc"]);
 
 const splitList = (v, re) =>
   [...new Set(String(v || "").split(",").map((x) => x.trim()).filter((x) => x && re.test(x)))];
@@ -169,10 +186,16 @@ export function redactIdentifyingDetails(text, opts = {}) {
       return `\uE002${keptRepos.length - 1}\uE002`;
     });
   }
-  out = out.replace(FQDN, (match) => {
+  out = out.replace(FQDN, (match, offset, fullStr) => {
     const lower = match.toLowerCase();
     if (DOMAIN_ALLOWLIST.has(lower)) return match;
     const labels = lower.split(".");
+    const ext = labels[labels.length - 1];
+    if (NON_TLD_FILE_EXTS.has(ext)) return match;
+    const prevChar = offset > 0 ? fullStr[offset - 1] : "";
+    if (AMBIGUOUS_CODE_EXTS.has(ext) && (prevChar === "/" || labels.length === 2)) {
+      return match;
+    }
     if (labels.length >= 2) {
       const root = labels.slice(-2).join(".");
       if (DOMAIN_ALLOWLIST.has(root)) return match;
