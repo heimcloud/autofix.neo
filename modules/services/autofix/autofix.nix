@@ -39,7 +39,9 @@
       redactFile = cfg.redact.termsFile;
       pinsStr = concatStringsSep "," (mapAttrsToList (l: id: "${l}:${toString id}") pr.pinnedReviewerIds);
       botLogin =
-        if pr.botLogin != null
+        if cfg.github.botLogin != null
+        then cfg.github.botLogin
+        else if pr.botLogin != null
         then pr.botLogin
         else env.forkOwner;
       # Upper bound of one lab run (lock wait + build + activation + settle +
@@ -247,9 +249,9 @@
         # toolchain must be in the hermes user profile too (not only the unit PATH).
         users.users.hermes.packages = af.extraPackages;
 
-        environment.systemPackages = [workerPkg] ++ optional workerOn checkScript;
+        environment.systemPackages = [workerPkg] ++ optional (workerOn || prAssistOn) checkScript;
         # Unit environment (no secrets) for interactive checks outside the unit.
-        environment.etc."neo-autofix/worker-env.json" = mkIf workerOn {source = workerEnvJson;};
+        environment.etc."neo-autofix/worker-env.json" = mkIf (workerOn || prAssistOn) {source = workerEnvJson;};
         # Same allowlist for interactive checks (`sudo -u hermes neo-autofix-worker
         # --check-token`, `neo-autofix-pr --check`): default OPS_TARGETS_FILE.
         environment.etc."neo-autofix/targets.json".source = targetsFile;

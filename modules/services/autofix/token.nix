@@ -18,7 +18,7 @@
     with lib; let
       cfg = config.neo.services.autofix;
       af = cfg.autofix;
-      on = cfg.enabled && af.enable && (af.fix.enable || af.prAssist.enable) && cfg.targets != [];
+      on = cfg.enabled && af.enable && (af.prAssist.enable || (af.fix.enable && cfg.targets != []));
       targets = import ../../../lib/targets.nix {inherit lib cfg;};
       env = import ../../../lib/env.nix {inherit lib config cfg targets;};
 

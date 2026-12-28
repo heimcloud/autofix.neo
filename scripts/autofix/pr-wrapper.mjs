@@ -405,7 +405,7 @@ export function tokenKind(token, scopesHeader) {
  * Exit 0 all ok, 2 push ok but no PR capability, 1 otherwise, 4 no token.
  */
 export async function checkMode(env = process.env) {
-  const targets = loadTargets(env);
+  const targets = loadDynamicRepos(env);
   const botLogin = env.OPS_PR_BOT_LOGIN || forkOwner(targets);
   const base = apiBase(env);
   const tokenFile = env.OPS_PR_TOKEN_FILE || "/run/neo-autofix/github-token";
@@ -420,7 +420,7 @@ export async function checkMode(env = process.env) {
     pr_ok: false,
     token_kind: kind,
     login: u.status === 200 ? String(u.data?.login || "") : null,
-    login_ok: u.status === 200 && String(u.data?.login || "").toLowerCase() === botLogin.toLowerCase(),
+    login_ok: u.status === 200 && (!botLogin || String(u.data?.login || "").toLowerCase() === botLogin.toLowerCase()),
     scopes,
     forks: {},
     messages: [],
@@ -428,11 +428,12 @@ export async function checkMode(env = process.env) {
   if (!out.api_ok) out.messages.push(`GET /user: HTTP ${u.status}`);
   else if (!out.login_ok) out.messages.push(`token belongs to ${out.login || "?"}, expected ${botLogin}`);
   for (const t of targets) {
-    const r = out.api_ok ? await call(base, token, "GET", `/repos/${t.fork}`) : { status: 0 };
-    out.forks[t.fork] = r.status === 200 ? { exists: true, push: r.data?.permissions?.push === true } : { exists: false, status: r.status };
+    const pushRepo = t.fork || t.upstream;
+    const r = out.api_ok ? await call(base, token, "GET", `/repos/${pushRepo}`) : { status: 0 };
+    out.forks[pushRepo] = r.status === 200 ? { exists: true, push: r.data?.permissions?.push === true } : { exists: false, status: r.status };
   }
   out.push_ok = out.login_ok && Object.values(out.forks).every((f) => f.exists && f.push);
-  if (out.api_ok && !out.push_ok) out.messages.push("no push permission on every configured fork");
+  if (out.api_ok && !out.push_ok) out.messages.push("no push permission on every configured repo/fork");
   if (kind !== "classic") {
     out.messages.push(`${kind} token: upstream PR creation unsupported (the PR loop needs a classic PAT with public_repo); PR loop disabled, compare links only`);
   } else if (!(scopes.includes("public_repo") || scopes.includes("repo"))) {
