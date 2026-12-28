@@ -17,9 +17,10 @@
  */
 import crypto from "node:crypto";
 import express, { Router } from "express";
-import { getDb, createRequestIncident, listDistinctCustomerRepoSlugs } from "./db.js";
+import { getDb, createRequestIncident, listDistinctCustomerRepoSlugs, upsertDecision, listRepositories } from "./db.js";
 import { redactIdentifyingDetails, mergeKnownSlugs, getExtraRedactSlugs } from "./redact.js";
 import { escapeHtml as esc, publicLayout } from "./layout.js";
+import { notifyAll } from "./web-push.js";
 
 const num = (v, d) => (Number.isFinite(Number(v)) && v !== "" && v != null ? Number(v) : d);
 export const LIMITS = {
@@ -157,50 +158,67 @@ const ERRORS = {
 export function renderPublicPage({ metrics, form, enabled, notice = "", error = "", values = {}, adminPath = "" }) {
   const m = metrics;
   const v = (k) => esc(String(values[k] ?? ""));
-  const stat = (label, value, hint) => `<div class="pub-stat"><span class="pub-num">${esc(String(value))}</span><span class="pub-lbl">${esc(label)}</span>${hint ? `<span class="pub-hint">${esc(hint)}</span>` : ""}</div>`;
+  const stat = (label, value) => `<div class="pub-stat"><span class="pub-num">${esc(String(value))}</span><span class="pub-lbl">${esc(label)}</span></div>`;
   const formHtml = enabled
-    ? `<form class="pub-form" method="post" action="/report" autocomplete="off">
+    ? `<form method="post" action="/report" autocomplete="off" class="form-grid">
       <input type="hidden" name="form_token" value="${esc(form.token)}" />
       <div class="pub-hp" aria-hidden="true"><label>Website <input name="website" tabindex="-1" autocomplete="off" /></label></div>
-      <div class="pub-row">
-        <label class="pub-field pub-grow">Title<input name="title" required maxlength="${LIMITS.title}" value="${v("title")}" placeholder="Short summary" /></label>
-        <label class="pub-field">Type<select name="type">
-          <option value="bug"${values.type === "feature" ? "" : " selected"}>Bug</option>
-          <option value="feature"${values.type === "feature" ? " selected" : ""}>Feature idea</option>
-        </select></label>
+      <div class="field">
+        <label>Title</label>
+        <input type="text" name="title" required maxlength="${LIMITS.title}" value="${v("title")}" placeholder="Short summary of the bug or request" />
       </div>
-      <label class="pub-field">What happened? What did you expect?<textarea name="description" required rows="7" maxlength="${LIMITS.body}" placeholder="Steps, error messages, what you expected…">${v("description")}</textarea></label>
-      <div class="pub-row">
-        <label class="pub-field pub-grow">Contact (optional, private: only the maintainer sees it)<input name="contact" maxlength="${LIMITS.contact}" value="${v("contact")}" placeholder="e-mail or handle" /></label>
-        <label class="pub-field">What is ${esc(form.question)}?<input name="answer" required inputmode="numeric" size="4" /></label>
+      <div class="field">
+        <label>Type</label>
+        <select name="type">
+          <option value="bug"${values.type === "feature" ? "" : " selected"}>Bug report</option>
+          <option value="feature"${values.type === "feature" ? " selected" : ""}>Feature request</option>
+        </select>
       </div>
-      <p class="pub-small">Do not paste passwords, tokens or personal data. Identifying details (addresses, e-mails, host names) are removed before the report is stored. Reports are reviewed by a human before anything happens.</p>
-      <button class="kbtn primary" type="submit">Send report</button>
+      <div class="field full">
+        <label>Details</label>
+        <textarea name="description" required rows="6" maxlength="${LIMITS.body}" placeholder="Steps to reproduce, error logs, or expected behavior…">${v("description")}</textarea>
+      </div>
+      <div class="field">
+        <label>Contact (optional, private)</label>
+        <input type="text" name="contact" maxlength="${LIMITS.contact}" value="${v("contact")}" placeholder="Email or GitHub handle" />
+      </div>
+      <div class="field">
+        <label>Verification: what is ${esc(form.question)}?</label>
+        <input type="text" name="answer" required inputmode="numeric" />
+      </div>
+      <div class="field full">
+        <p class="page-sub" style="margin:0">Identifying details (IP addresses, emails, hostnames) are stripped before storage. Reports wait for maintainer approval before opening a GitHub issue.</p>
+      </div>
+      <div class="field actions">
+        <button class="btn primary" type="submit">Submit report</button>
+      </div>
     </form>`
-    : `<p class="pub-small">Manual reports are switched off on this host.</p>`;
+    : `<p class="page-sub">Public report submissions are disabled on this server.</p>`;
   return publicLayout({
     title: "Autofix",
     adminPath,
-    body: `<div class="pub-wrap">
-    <section class="pub-hero">
-      <h1>Autofix incident desk</h1>
-      <p class="pub-lead">Neo hosts report failed updates and broken services here automatically. Each incident is triaged by an AI agent; fixable ones get a code fix on a branch, an automated lab test with rollback, and a pull request to the upstream project. A human reviews every pull request: nothing is merged automatically.</p>
-    </section>
+    body: `
+    <div class="page-header">
+      <div>
+        <h1>Autofix</h1>
+        <p class="page-sub">Automated GitHub pull request review, sandboxed fixing, and repository maintenance.</p>
+      </div>
+    </div>
     <section class="pub-stats" aria-label="Public metrics">
-      ${stat("incidents received", m.received)}
-      ${stat("in the last 30 days", m.last30Days)}
-      ${stat("fixed", m.fixed)}
-      ${stat("open", m.open)}
-      ${stat("median time to fix", durationText(m.medianTimeToFixSec), "report → resolved")}
+      ${stat("Reports received", m.received)}
+      ${stat("Last 30 days", m.last30Days)}
+      ${stat("Resolved", m.fixed)}
+      ${stat("Open", m.open)}
+      ${stat("Median fix time", durationText(m.medianTimeToFixSec))}
     </section>
-    <section class="pub-card">
-      <h2>Report a bug or suggest a feature</h2>
-      ${notice ? `<p class="pub-flash ok">${esc(notice)}</p>` : ""}
-      ${error ? `<p class="pub-flash err">${esc(error)}</p>` : ""}
-      ${formHtml}
-    </section>
-    <p class="pub-small pub-foot">Numbers are aggregate counts only and refresh every minute. <a href="/health">Health</a></p>
-  </div>`,
+    <section class="panel">
+      <div class="panel-head"><h2 class="panel-title">Submit an anonymized report</h2></div>
+      <div class="panel-body">
+        ${notice ? `<div class="banner ok">${esc(notice)}</div>` : ""}
+        ${error ? `<div class="banner err">${esc(error)}</div>` : ""}
+        ${formHtml}
+      </div>
+    </section>`,
   });
 }
 
@@ -244,13 +262,50 @@ export function createPublicRouter({ adminPath = "" } = {}) {
     const red = (s) => redactIdentifyingDetails(s, { knownSlugs });
     // Control characters out, then redact (title single line).
     const clean = (s) => s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
-    createRequestIncident({
+    const cleanTitle = red(clean(title).replace(/\s+/g, " "));
+    const cleanBody = red(clean(desc));
+    const inc = createRequestIncident({
       source: "manual",
-      title: red(clean(title).replace(/\s+/g, " ")),
+      title: cleanTitle,
       requestType: b.type === "feature" ? "feature" : "bug",
-      logsExcerpt: red(clean(desc)),
+      logsExcerpt: cleanBody,
       contact: contact ? clean(contact) : null,
     });
+    try {
+      const defaultRepo = listRepositories()[0]?.slug || "";
+      const { decision, created: decCreated } = upsertDecision({
+        kind: "incident_to_issue",
+        ref_key: `incident-report:${inc.id}`,
+        repo: defaultRepo || null,
+        incident_id: inc.id,
+        title: `Approve report: ${cleanTitle}`,
+        summary: cleanBody.slice(0, 260),
+        options: [
+          { value: "create_issue_and_fix", label: "Create GitHub issue & fix", tone: "primary" },
+          { value: "ignore", label: "Dismiss", tone: "secondary" },
+        ],
+        payload: {
+          incident_id: inc.id,
+          issue_title: cleanTitle,
+          issue_body: cleanBody,
+          default_repo: defaultRepo,
+        },
+      });
+      if (decCreated && decision) {
+        Promise.resolve()
+          .then(() =>
+            notifyAll({
+              title: decision.title,
+              body: "Anonymized report waiting in Inbox.",
+              url: "/admin/inbox",
+              tag: `decision-${decision.id}`,
+            }),
+          )
+          .catch(() => {});
+      }
+    } catch {
+      /* ignore */
+    }
     day.n += 1;
     metricsCache = null;
     return page(res, 201, { notice: "Thanks, your report was received. A human will look at it." });

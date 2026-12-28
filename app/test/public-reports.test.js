@@ -73,13 +73,12 @@ test("public page: same look as the board, explanation, metrics, form", async ()
   await withPublic(async (port) => {
     const r = await request(port, "GET", "/");
     assert.equal(r.status, 200);
-    assert.match(r.body, /<body class="wide pub">/);
-    assert.match(r.body, /\/css\/board\.css/);
-    assert.match(r.body, /Autofix incident desk/);
-    assert.match(r.body, /incidents received/);
-    assert.match(r.body, /median time to fix/);
+    assert.match(r.body, /\/css\/app\.css/);
+    assert.match(r.body, /<h1>Autofix<\/h1>/);
+    assert.match(r.body, /Reports received/);
+    assert.match(r.body, /Median fix time/);
     assert.match(r.body, /name="website"/); // honeypot
-    assert.match(r.body, /What is \d+ \+ \d+\?/);
+    assert.match(r.body, /what is \d+ \+ \d+\?/i);
     for (const leak of ["labhost-a", "192.0.2.10", "acme-corp", "searxng", "engine failed", "pub-1"]) assert.ok(!r.body.includes(leak), leak);
     const m = await request(port, "GET", "/metrics.json");
     const j = JSON.parse(m.body);

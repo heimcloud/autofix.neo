@@ -1,20 +1,23 @@
 /**
- * PWA Dashboard routes:
- *  - GET  /inbox                      Pending Decisions (untrusted PR runs, Hermes questions, failures)
- *  - POST /decisions/:id/resolve      Apply a decision choice (optionally trust author + enqueue PR assist)
- *  - GET  /prs                        Pull Requests overview + manual Sync / Review / Autofix triggers
- *  - POST /prs/action                 Enqueue pr-assist job (sync, review, autofix)
- *  - POST /trusted-authors/add        Add a GitHub login to runtime whitelist + mirror to state/trusted-authors.json
- *  - POST /trusted-authors/remove     Remove a GitHub login from runtime whitelist
- *  - GET  /notifications              PWA install / Web Push setup + connected devices + Trusted Authors editor
- *  - GET  /api/push/vapid-key         Return VAPID public key (auto-generates pair if needed)
- *  - POST /api/push/subscribe         Save browser PushSubscription
- *  - POST /api/push/unsubscribe       Remove browser PushSubscription
- *  - POST /api/push/test              Send a test Web Push to all subscribed devices
+ * Generic GitHub Automation PWA Dashboard:
+ *  - GET  /inbox                      Decisions & approvals (first-time authors, anonymized reports, Hermes questions)
+ *  - POST /decisions/:id/resolve      One-tap decision resolution (trust & run, create GH issue & fix, merge, dismiss)
+ *  - GET  /prs                        Activity (segmented Pull Requests & GitHub Issues across all repos)
+ *  - POST /prs/action                 Sync, AI review, autofix, issue fix, or merge PR
+ *  - GET  /repos                      Manage ANY GitHub repo (zero Nix rebuilds) + Scheduled Update Watchers
+ *  - POST /repos/add                  Add or update a repository + mirror state/repos.json
+ *  - POST /repos/delete               Remove a repository
+ *  - POST /watchers/add               Add a scheduled changelog/update watcher to a repo
+ *  - POST /watchers/run               Trigger a watcher immediately
+ *  - POST /watchers/delete            Remove a watcher
+ *  - GET  /notifications              Phone PWA Web Push setup + GitHub token status + Trusted Authors
+ *  - POST /trusted-authors/add|remove Manage runtime trusted authors + mirror state/trusted-authors.json
+ *  - GET/POST /api/push/*             Web Push VAPID & subscription endpoints
  */
 import fs from "node:fs";
 import path from "node:path";
-import { adminLayout, escapeHtml } from "./layout.js";
+import { pwaLayout, escapeHtml } from "./layout.js";
+import { icons } from "./icons.js";
 import {
   listDecisions,
   getDecision,
@@ -22,6 +25,14 @@ import {
   countPendingDecisions,
   listPullRequests,
   getPullRequest,
+  listGithubIssues,
+  listRepositories,
+  upsertRepository,
+  deleteRepository,
+  seedRepositoriesIfEmpty,
+  listWatchers,
+  createWatcher,
+  deleteWatcher,
   listPushSubscriptions,
   upsertPushSubscription,
   deletePushSubscription,
@@ -30,7 +41,13 @@ import {
   addTrustedAuthor,
   removeTrustedAuthor,
 } from "./db.js";
-import { enqueuePrAssistJob, syncTrustedAuthorsFile, getDataDir } from "./queue.js";
+import {
+  enqueuePrAssistJob,
+  syncTrustedAuthorsFile,
+  syncReposFile,
+  syncWatchersFile,
+  getDataDir,
+} from "./queue.js";
 import { ingestResultsDir } from "./results.js";
 import { getOrCreateVapidKeys, notifyAll } from "./web-push.js";
 import { loadTargets, LOGIN_RE } from "./targets.js";
@@ -49,9 +66,8 @@ export function configuredTrustedAuthors(env = process.env) {
     .split(",")
     .map((s) => s.trim().toLowerCase())
     .filter((s) => s && LOGIN_RE.test(s));
-  const targets = loadTargets(env);
   const fromTargets = [];
-  for (const t of targets) {
+  for (const t of loadTargets(env)) {
     for (const login of t.trustedAuthors || []) {
       const clean = String(login).trim().toLowerCase();
       if (clean && LOGIN_RE.test(clean)) fromTargets.push(clean);
@@ -62,13 +78,67 @@ export function configuredTrustedAuthors(env = process.env) {
 
 export function effectiveTrustedAuthorSet(env = process.env) {
   const set = new Set(configuredTrustedAuthors(env));
-  for (const row of listTrustedAuthors()) {
-    set.add(String(row.login || "").toLowerCase());
-  }
+  for (const row of listTrustedAuthors()) set.add(String(row.login || "").toLowerCase());
   return set;
 }
 
-function statusBadge(label, tone = "muted") {
+function safeIngest() {
+  try {
+    ingestResultsDir();
+  } catch (err) {
+    console.error("[dashboard] ingestResultsDir", err);
+  }
+}
+
+function ensureReposSeeded() {
+  try {
+    const cur = listRepositories();
+    if (!cur.length) {
+      const seeded = seedRepositoriesIfEmpty(loadTargets());
+      if (seeded.length) syncReposFile(seeded);
+      return seeded;
+    }
+    return cur;
+  } catch {
+    return [];
+  }
+}
+
+function readSyncStatus() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(getDataDir(), "state", "pr-assist-status.json"), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function flashBanner(q) {
+  if (q?.err) return `<div class="banner err">${icons.alert(16)}<div>${escapeHtml(q.err)}</div></div>`;
+  if (q?.msg) return `<div class="banner ok">${icons.check(16)}<div>${escapeHtml(q.msg)}</div></div>`;
+  return "";
+}
+
+function readOnlyAlert(readOnly) {
+  if (!readOnly) return "";
+  return `<div class="banner warn">${icons.alert(16)}<div><strong>Read-only mode.</strong> Changes are disabled.</div></div>`;
+}
+
+function syncStatusBanner() {
+  const st = readSyncStatus();
+  if (!st) return "";
+  const out = [];
+  if (st.token_error) {
+    out.push(
+      `<div class="banner warn">${icons.alert(16)}<div><strong>GitHub token rejected (${escapeHtml(st.token_error)}).</strong> Public repos still sync read-only, but creating issues, commenting, pushing fixes, and merging need a valid classic PAT (<code>public_repo</code>).</div></div>`,
+    );
+  }
+  if (Array.isArray(st.errors) && st.errors.length) {
+    out.push(`<div class="banner err">${icons.alert(16)}<div><strong>Sync error:</strong> ${escapeHtml(st.errors.join("; "))}</div></div>`);
+  }
+  return out.join("");
+}
+
+function badge(label, tone = "muted") {
   return `<span class="badge ${tone}">${escapeHtml(label)}</span>`;
 }
 
@@ -79,135 +149,136 @@ function checksTone(st) {
   return "muted";
 }
 
-function reviewTone(st) {
-  if (st === "approved" || st === "reviewed") return "ok";
-  if (st === "changes_requested" || st === "needs_decision") return "warn";
-  if (st === "error") return "err";
-  return "muted";
-}
-
-function autofixTone(st) {
-  if (st === "pushed" || st === "fixed") return "ok";
-  if (st === "commented" || st === "needs_decision") return "warn";
-  if (st === "failed" || st === "error") return "err";
-  return "muted";
-}
-
 function shortSha(sha) {
   return String(sha || "").slice(0, 7) || "—";
 }
 
-function safeIngest() {
-  try {
-    ingestResultsDir();
-  } catch (err) {
-    console.error("[pr-dashboard] ingestResultsDir", err);
-  }
+function shortDate(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16);
+  const diffMin = Math.round((Date.now() - d.getTime()) / 60_000);
+  if (diffMin < 1) return "just now";
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffH = Math.round(diffMin / 60);
+  if (diffH < 24) return `${diffH}h ago`;
+  return `${Math.round(diffH / 24)}d ago`;
 }
 
-function renderSyncStatusBanner() {
-  try {
-    const file = path.join(getDataDir(), "state", "pr-assist-status.json");
-    const st = JSON.parse(fs.readFileSync(file, "utf8"));
-    const msgs = [];
-    if (st?.token_error) {
-      msgs.push(
-        `<strong>GitHub token issue:</strong> ${escapeHtml(st.token_error)}. Public PRs still sync read-only, but commenting and pushing fixes need a valid classic PAT (<code>public_repo</code>) for the bot account in Neo → Services → Autofix → GitHub → Token.`,
-      );
-    }
-    if (Array.isArray(st?.errors) && st.errors.length) {
-      msgs.push(`<strong>PR sync errors:</strong> ${escapeHtml(st.errors.join("; "))}`);
-    }
-    return msgs.map((m) => `<div class="alert warn">${m}</div>`).join("");
-  } catch {
-    return "";
-  }
-}
+// ------------------------------------------------------------------ Inbox
 
-function renderDecisionCard(d, base, { readOnly }) {
+function renderDecisionRow(d, base, { readOnly, repos }) {
   const options = parseJson(d.options_json, []);
   const payload = parseJson(d.payload_json, {});
   const isPending = d.status === "pending";
-  const prTag = d.repo && d.pr_number ? `${d.repo}#${d.pr_number}` : d.repo || (d.incident_id ? `Incident #${d.incident_id}` : d.kind);
-  const prUrl = payload.html_url && /^https:\/\/github\.com\//.test(String(payload.html_url)) ? String(payload.html_url) : "";
+  const refLabel = d.repo && d.pr_number ? `${d.repo}#${d.pr_number}` : d.repo || (d.incident_id ? `Report #${d.incident_id}` : d.kind);
+  const ghUrl = payload.html_url && /^https:\/\/github\.com\//.test(String(payload.html_url)) ? String(payload.html_url) : "";
+  const kindLabels = {
+    pr_untrusted_run: ["New PR author", "warn"],
+    issue_untrusted_run: ["New issue author", "warn"],
+    incident_to_issue: ["Anonymized report", "info"],
+    pr_decision: ["Hermes question", "info"],
+    issue_decision: ["Hermes question", "info"],
+    watcher_decision: ["Update decision", "warn"],
+    pr_author_id_mismatch: ["Author ID mismatch", "err"],
+  };
+  const [kindText, kindTone] = kindLabels[d.kind] || [d.kind.replace(/_/g, " "), "muted"];
 
   const defaultOptions = options.length
     ? options
     : [
-        { value: "approve", label: "Approve & run", tone: "primary" },
+        { value: "approve", label: "Approve", tone: "primary" },
         { value: "dismiss", label: "Dismiss", tone: "secondary" },
       ];
 
-  const actionsHtml = !isPending
-    ? `<div class="decision-resolved">
-        ${statusBadge(d.status, d.status === "resolved" ? "ok" : "muted")}
-        <span>Choice: <strong>${escapeHtml(d.choice || "—")}</strong></span>
-        ${d.note ? `<span class="muted">· ${escapeHtml(d.note)}</span>` : ""}
-        <span class="muted">· ${escapeHtml(d.resolved_at || "")}</span>
-      </div>`
-    : readOnly
-      ? `<p class="muted">Read-only mode: decision actions disabled.</p>`
-      : `<form method="post" action="${base}/decisions/${d.id}/resolve" class="decision-form">
-          <div class="decision-actions">
-            ${defaultOptions
-              .map((opt) => {
-                const cls = opt.tone === "primary" ? "btn" : opt.tone === "danger" ? "btn danger" : "btn secondary";
-                return `<button class="${cls}" type="submit" name="choice" value="${escapeHtml(opt.value)}">${escapeHtml(opt.label)}</button>`;
-              })
-              .join("")}
-          </div>
-          ${
-            d.kind === "pr_untrusted_run"
-              ? ""
-              : `<div class="decision-note-row">
-                  <input type="text" name="note" placeholder="Optional instruction or note for Hermes…" maxlength="1000" />
-                </div>`
-          }
-        </form>`;
+  const isSimpleOneTap = d.kind === "pr_untrusted_run" || d.kind === "issue_untrusted_run";
+  const isIncidentReport = d.kind === "incident_to_issue";
 
-  return `<article class="pwa-card decision-card ${isPending ? "is-pending" : "is-done"}">
-    <div class="pwa-card-head">
-      <div class="pwa-card-meta">
-        ${statusBadge(d.kind.replace(/_/g, " "), isPending ? "warn" : "muted")}
-        <span class="mono">${escapeHtml(prTag)}</span>
-        ${payload.author_login ? `<span class="muted">by @${escapeHtml(payload.author_login)}</span>` : ""}
+  let controlsHtml = "";
+  if (!isPending) {
+    controlsHtml = `<div class="row-meta">
+      ${badge(d.status, d.status === "resolved" ? "ok" : "muted")}
+      <span>Choice: <strong>${escapeHtml(d.choice || "—")}</strong></span>
+      ${d.note ? `<span>· ${escapeHtml(d.note)}</span>` : ""}
+      <span>· ${escapeHtml(shortDate(d.resolved_at))}</span>
+    </div>`;
+  } else if (!readOnly) {
+    const repoSelect =
+      isIncidentReport && repos.length
+        ? `<select name="target_repo" aria-label="Target repository">
+            ${repos
+              .map(
+                (r) =>
+                  `<option value="${escapeHtml(r.slug)}"${r.slug === (d.repo || payload.default_repo) ? " selected" : ""}>${escapeHtml(r.slug)}</option>`,
+              )
+              .join("")}
+          </select>`
+        : "";
+
+    const noteInput = isSimpleOneTap
+      ? ""
+      : `<input type="text" name="note" placeholder="Optional instruction for Hermes…" maxlength="1000" />`;
+
+    controlsHtml = `<form method="post" action="${base}/decisions/${d.id}/resolve" class="row-actions">
+      ${repoSelect}
+      ${noteInput}
+      ${defaultOptions
+        .map((opt) => {
+          const cls = opt.tone === "primary" ? "btn primary" : opt.tone === "danger" ? "btn danger" : "btn";
+          return `<button class="${cls}" type="submit" name="choice" value="${escapeHtml(opt.value)}">${escapeHtml(opt.label)}</button>`;
+        })
+        .join("")}
+    </form>`;
+  }
+
+  return `<li class="list-row">
+    <div class="row-top">
+      <div>
+        <h2 class="row-title">
+          ${ghUrl ? `<a href="${escapeHtml(ghUrl)}" target="_blank" rel="noopener">${escapeHtml(d.title)}${icons.external(14)}</a>` : escapeHtml(d.title)}
+        </h2>
+        <div class="row-meta">
+          ${badge(kindText, isPending ? kindTone : "muted")}
+          <span class="mono">${escapeHtml(refLabel)}</span>
+          ${payload.author_login ? `<span>by <strong>@${escapeHtml(payload.author_login)}</strong></span>` : ""}
+          <span>${escapeHtml(shortDate(d.created_at))}</span>
+        </div>
       </div>
-      <span class="muted small">${escapeHtml(d.created_at || "")}</span>
     </div>
-    <h2 class="pwa-card-title">${escapeHtml(d.title)}</h2>
-    ${d.summary ? `<p class="pwa-card-body">${escapeHtml(d.summary)}</p>` : ""}
-    ${prUrl ? `<p class="small"><a href="${escapeHtml(prUrl)}" target="_blank" rel="noopener">Open on GitHub ↗</a></p>` : ""}
-    ${actionsHtml}
-  </article>`;
+    ${d.summary ? `<p class="row-summary">${escapeHtml(d.summary)}</p>` : ""}
+    ${controlsHtml}
+  </li>`;
 }
 
-function renderPrCard(pr, base, { readOnly, trustedSet }) {
+// ------------------------------------------------------------------ Activity (PRs & Issues)
+
+function renderPrRow(pr, base, { readOnly, trustedSet }) {
   const checks = parseJson(pr.checks_json, []);
-  const labels = parseJson(pr.labels_json, []);
   const isTrusted = Boolean(pr.trusted) || trustedSet.has(String(pr.author_login || "").toLowerCase());
-  const prUrl = pr.html_url && /^https:\/\/github\.com\//.test(String(pr.html_url)) ? pr.html_url : "";
-  const failingChecks = checks.filter((c) => ["failure", "timed_out", "cancelled", "action_required"].includes(String(c.conclusion || "")));
+  const ghUrl = pr.html_url && /^https:\/\/github\.com\//.test(String(pr.html_url)) ? pr.html_url : "";
+  const canMerge = pr.state === "open" && !pr.draft && pr.checks_status === "success";
 
   const checksHtml = checks.length
-    ? `<div class="check-pills">${checks
-        .slice(0, 12)
+    ? `<div class="checks-strip">${checks
+        .slice(0, 10)
         .map((c) => {
-          const conclusion = c.conclusion || c.status || "pending";
-          const tone = conclusion === "success" ? "ok" : ["failure", "timed_out", "action_required"].includes(conclusion) ? "err" : "warn";
-          return `<span class="check-pill ${tone}" title="${escapeHtml(c.name + ": " + conclusion)}">${escapeHtml(c.name)}</span>`;
+          const st = c.conclusion || c.status || "pending";
+          const dotCls = st === "success" ? "ok" : ["failure", "timed_out", "action_required"].includes(st) ? "err" : "warn";
+          return `<span class="check-chip" title="${escapeHtml(c.name + ": " + st)}"><span class="dot ${dotCls}"></span>${escapeHtml(c.name)}</span>`;
         })
         .join("")}</div>`
-    : `<span class="muted small">No check runs reported yet</span>`;
+    : "";
 
   const actionsHtml = readOnly
     ? ""
-    : `<div class="pr-actions">
+    : `<div class="row-actions">
         <form method="post" action="${base}/prs/action" class="inline-form">
           <input type="hidden" name="repo" value="${escapeHtml(pr.repo)}" />
           <input type="hidden" name="pr_number" value="${pr.number}" />
           <input type="hidden" name="head_sha" value="${escapeHtml(pr.head_sha)}" />
-          <button class="btn secondary small" type="submit" name="action" value="review">Run AI review</button>
-          <button class="btn small" type="submit" name="action" value="autofix">Run autofix</button>
+          <button class="btn sm" type="submit" name="action" value="review">AI Review</button>
+          <button class="btn sm" type="submit" name="action" value="autofix">Autofix</button>
+          ${canMerge ? `<button class="btn primary sm" type="submit" name="action" value="merge_pr">${icons.merge(14)}<span>Merge</span></button>` : ""}
         </form>
         ${
           !isTrusted && pr.author_login
@@ -215,99 +286,267 @@ function renderPrCard(pr, base, { readOnly, trustedSet }) {
                 <input type="hidden" name="login" value="${escapeHtml(pr.author_login)}" />
                 <input type="hidden" name="github_id" value="${pr.author_id || ""}" />
                 <input type="hidden" name="return_to" value="${base}/prs" />
-                <button class="btn secondary small" type="submit">Trust @${escapeHtml(pr.author_login)}</button>
+                <button class="btn sm ghost" type="submit">${icons.shield(14)}<span>Trust @${escapeHtml(pr.author_login)}</span></button>
               </form>`
             : ""
         }
       </div>`;
 
-  return `<article class="pwa-card pr-card">
-    <div class="pwa-card-head">
-      <div class="pwa-card-meta">
-        <span class="mono strong">${escapeHtml(pr.repo)}#${pr.number}</span>
-        ${pr.draft ? statusBadge("draft", "muted") : statusBadge(pr.state, pr.state === "open" ? "ok" : "muted")}
-        ${isTrusted ? statusBadge("trusted", "ok") : statusBadge("untrusted", "warn")}
-        ${statusBadge(`checks: ${pr.checks_status}`, checksTone(pr.checks_status))}
-        ${pr.review_status && pr.review_status !== "none" ? statusBadge(`review: ${pr.review_status}`, reviewTone(pr.review_status)) : ""}
-        ${pr.autofix_status && pr.autofix_status !== "none" ? statusBadge(`autofix: ${pr.autofix_status} (${pr.autofix_attempts})`, autofixTone(pr.autofix_status)) : ""}
+  return `<li class="list-row">
+    <div class="row-top">
+      <div>
+        <h2 class="row-title">
+          ${ghUrl ? `<a href="${escapeHtml(ghUrl)}" target="_blank" rel="noopener">${escapeHtml(pr.title || "(untitled)")}${icons.external(14)}</a>` : escapeHtml(pr.title || "(untitled)")}
+        </h2>
+        <div class="row-meta">
+          <span class="mono">${escapeHtml(pr.repo)}#${pr.number}</span>
+          <span>@${escapeHtml(pr.author_login || "unknown")}</span>
+          ${isTrusted ? badge("trusted", "ok") : badge("untrusted", "warn")}
+          ${badge(`checks: ${pr.checks_status}`, checksTone(pr.checks_status))}
+          ${pr.review_status && pr.review_status !== "none" ? badge(`review: ${pr.review_status}`, pr.review_status === "approved" ? "ok" : "info") : ""}
+          ${pr.autofix_status && pr.autofix_status !== "none" ? badge(`autofix: ${pr.autofix_status}`, pr.autofix_status === "pushed" ? "ok" : "warn") : ""}
+          <span class="mono">${escapeHtml(pr.head_ref || "?")} → ${escapeHtml(pr.base_ref || "?")} · ${escapeHtml(shortSha(pr.head_sha))}</span>
+        </div>
       </div>
-      <span class="mono muted small">${escapeHtml(shortSha(pr.head_sha))}</span>
     </div>
-    <h2 class="pwa-card-title">
-      ${prUrl ? `<a href="${escapeHtml(prUrl)}" target="_blank" rel="noopener">${escapeHtml(pr.title || "(untitled)")}</a>` : escapeHtml(pr.title || "(untitled)")}
-    </h2>
-    <p class="small muted">
-      Author: <strong>@${escapeHtml(pr.author_login || "unknown")}</strong>
-      · <code>${escapeHtml(pr.head_ref || "?")}</code> → <code>${escapeHtml(pr.base_ref || "?")}</code>
-      ${pr.maintainer_can_modify ? "· maintainer push allowed" : "· comment-only (push disabled)"}
-      ${labels.length ? `· labels: ${labels.map((l) => escapeHtml(l)).join(", ")}` : ""}
-    </p>
     ${checksHtml}
-    ${failingChecks.length ? `<p class="small err-text">Failing: ${failingChecks.map((c) => escapeHtml(c.name)).join(", ")}</p>` : ""}
     ${
       pr.review_summary
-        ? `<details class="pr-details"><summary>AI Review (${escapeHtml(shortSha(pr.review_sha || pr.head_sha))})</summary><pre class="pr-pre">${escapeHtml(pr.review_summary)}</pre></details>`
+        ? `<details class="disclosure"><summary><span>AI Review (${escapeHtml(shortSha(pr.review_sha || pr.head_sha))})</span><span>Expand</span></summary><div class="disclosure-body"><pre class="code-block">${escapeHtml(pr.review_summary)}</pre></div></details>`
         : ""
     }
     ${
       pr.autofix_summary
-        ? `<details class="pr-details"><summary>Autofix (${escapeHtml(pr.autofix_status)})</summary><pre class="pr-pre">${escapeHtml(pr.autofix_summary)}</pre></details>`
+        ? `<details class="disclosure"><summary><span>Autofix Log</span><span>Expand</span></summary><div class="disclosure-body"><pre class="code-block">${escapeHtml(pr.autofix_summary)}</pre></div></details>`
         : ""
     }
     ${actionsHtml}
-  </article>`;
+  </li>`;
 }
 
-export function registerPrDashboardRoutes(router, { readOnly = false, flash, readOnlyBanner, refuseMutations, wantsJson }) {
-  // ---- Inbox / Decisions ----
+function renderIssueRow(iss, base, { readOnly, trustedSet }) {
+  const isTrusted = Boolean(iss.trusted) || trustedSet.has(String(iss.author_login || "").toLowerCase());
+  const ghUrl = iss.html_url && /^https:\/\/github\.com\//.test(String(iss.html_url)) ? iss.html_url : "";
+  const prUrl = iss.linked_pr_url && /^https:\/\/github\.com\//.test(String(iss.linked_pr_url)) ? iss.linked_pr_url : "";
+
+  return `<li class="list-row">
+    <div class="row-top">
+      <div>
+        <h2 class="row-title">
+          ${ghUrl ? `<a href="${escapeHtml(ghUrl)}" target="_blank" rel="noopener">${escapeHtml(iss.title || "(untitled)")}${icons.external(14)}</a>` : escapeHtml(iss.title || "(untitled)")}
+        </h2>
+        <div class="row-meta">
+          <span class="mono">${escapeHtml(iss.repo)}#${iss.number}</span>
+          <span>@${escapeHtml(iss.author_login || "unknown")}</span>
+          ${isTrusted ? badge("trusted", "ok") : badge("untrusted", "warn")}
+          ${badge(iss.status || iss.state, iss.status === "pr_opened" ? "ok" : "muted")}
+          ${prUrl ? `<a class="mono" href="${escapeHtml(prUrl)}" target="_blank" rel="noopener">PR #${iss.linked_pr_number}</a>` : ""}
+        </div>
+      </div>
+    </div>
+    ${iss.summary ? `<p class="row-summary">${escapeHtml(iss.summary)}</p>` : ""}
+    ${
+      readOnly || iss.state !== "open"
+        ? ""
+        : `<div class="row-actions">
+            <form method="post" action="${base}/prs/action" class="inline-form">
+              <input type="hidden" name="repo" value="${escapeHtml(iss.repo)}" />
+              <input type="hidden" name="issue_number" value="${iss.number}" />
+              <input type="hidden" name="return_to" value="${base}/prs?tab=issues" />
+              <button class="btn primary sm" type="submit" name="action" value="fix_issue">Investigate &amp; open PR</button>
+            </form>
+          </div>`
+    }
+  </li>`;
+}
+
+// ------------------------------------------------------------------ Repos & Watchers
+
+function renderRepoRow(r, watchers, base, { readOnly }) {
+  const watcherRows = watchers.length
+    ? watchers
+        .map((w) => {
+          const prLink = w.last_pr_url && /^https:\/\/github\.com\//.test(String(w.last_pr_url)) ? w.last_pr_url : "";
+          const stTone = w.last_status === "pr_opened" || w.last_status === "up_to_date" ? "ok" : w.last_status === "error" ? "err" : "muted";
+          return `<div class="watcher-item">
+            <div>
+              <strong>${escapeHtml(w.name)}</strong>
+              <div class="row-meta">
+                ${badge(w.schedule, "info")}
+                ${w.auto_merge ? badge("auto-merge", "ok") : badge("manual merge", "muted")}
+                ${badge(w.last_status || "idle", stTone)}
+                ${w.last_run_at ? `<span>Last run ${escapeHtml(shortDate(w.last_run_at))}</span>` : `<span>Never run</span>`}
+                ${prLink ? `<a class="mono" href="${escapeHtml(prLink)}" target="_blank" rel="noopener">PR #${w.last_pr_number}</a>` : ""}
+              </div>
+              <p class="row-summary">${escapeHtml(w.last_summary || w.prompt)}</p>
+            </div>
+            ${
+              readOnly
+                ? ""
+                : `<div class="inline-form">
+                    <form method="post" action="${base}/watchers/run" class="inline-form">
+                      <input type="hidden" name="watcher_id" value="${w.id}" />
+                      <button class="btn sm" type="submit">${icons.play(13)}<span>Run now</span></button>
+                    </form>
+                    <form method="post" action="${base}/watchers/delete" class="inline-form">
+                      <input type="hidden" name="watcher_id" value="${w.id}" />
+                      <button class="btn sm ghost" type="submit" aria-label="Delete watcher">${icons.trash(14)}</button>
+                    </form>
+                  </div>`
+            }
+          </div>`;
+        })
+        .join("")
+    : `<p class="page-sub">No update watchers yet. Add one to track upstream releases, read changelogs, open PRs, and auto-merge when CI passes.</p>`;
+
+  return `<li class="list-row">
+    <div class="row-top">
+      <div>
+        <h2 class="row-title">
+          <a href="https://github.com/${escapeHtml(r.slug)}" target="_blank" rel="noopener"><span class="mono">${escapeHtml(r.slug)}</span>${icons.external(14)}</a>
+        </h2>
+        <div class="row-meta">
+          ${r.enabled ? badge("active", "ok") : badge("paused", "muted")}
+          ${r.fork_slug ? `<span>fork <span class="mono">${escapeHtml(r.fork_slug)}</span></span>` : `<span>direct push</span>`}
+          ${r.base_ref ? `<span>base <span class="mono">${escapeHtml(r.base_ref)}</span></span>` : `<span>default branch</span>`}
+          <span>merge: <span class="mono">${escapeHtml(r.auto_merge_method || "rebase")}</span></span>
+        </div>
+      </div>
+      ${
+        readOnly
+          ? ""
+          : `<form method="post" action="${base}/repos/delete" onsubmit="return confirm('Remove ${escapeHtml(r.slug)} from Autofix?');">
+              <input type="hidden" name="slug" value="${escapeHtml(r.slug)}" />
+              <button class="btn sm ghost" type="submit" aria-label="Remove repository">${icons.trash(15)}</button>
+            </form>`
+      }
+    </div>
+
+    ${
+      readOnly
+        ? ""
+        : `<form method="post" action="${base}/repos/add">
+            <input type="hidden" name="slug" value="${escapeHtml(r.slug)}" />
+            <input type="hidden" name="fork_slug" value="${escapeHtml(r.fork_slug || "")}" />
+            <input type="hidden" name="base_ref" value="${escapeHtml(r.base_ref || "")}" />
+            <input type="hidden" name="custom_instructions" value="${escapeHtml(r.custom_instructions || "")}" />
+            <div class="toggle-grid">
+              <label class="toggle"><input type="checkbox" name="enabled" value="1"${r.enabled ? " checked" : ""} /> Active</label>
+              <label class="toggle"><input type="checkbox" name="pr_review" value="1"${r.pr_review ? " checked" : ""} /> PR review</label>
+              <label class="toggle"><input type="checkbox" name="pr_autofix" value="1"${r.pr_autofix ? " checked" : ""} /> PR autofix</label>
+              <label class="toggle"><input type="checkbox" name="issue_autopilot" value="1"${r.issue_autopilot ? " checked" : ""} /> Issue autopilot</label>
+              <label class="toggle"><input type="checkbox" name="auto_merge_bot" value="1"${r.auto_merge_bot ? " checked" : ""} /> Auto-merge bot PRs</label>
+              <label class="toggle"><input type="checkbox" name="auto_merge_human" value="1"${r.auto_merge_human ? " checked" : ""} /> Auto-merge trusted PRs</label>
+              <select name="auto_merge_method" aria-label="Merge method" style="width:auto;min-height:30px;padding:0.2rem 0.5rem">
+                <option value="rebase"${r.auto_merge_method === "rebase" ? " selected" : ""}>rebase</option>
+                <option value="squash"${r.auto_merge_method === "squash" ? " selected" : ""}>squash</option>
+                <option value="merge"${r.auto_merge_method === "merge" ? " selected" : ""}>merge</option>
+              </select>
+              <button class="btn sm" type="submit">Save</button>
+            </div>
+          </form>`
+    }
+
+    <div class="watchers-box">
+      <div class="watchers-head">
+        <span>${icons.clock(14)} Update Watchers (${watchers.length})</span>
+      </div>
+      ${watcherRows}
+      ${
+        readOnly
+          ? ""
+          : `<details class="disclosure">
+              <summary><span>${icons.plus(14)} Add update watcher for ${escapeHtml(r.slug)}</span><span>Expand</span></summary>
+              <div class="disclosure-body">
+                <form method="post" action="${base}/watchers/add" class="form-grid">
+                  <input type="hidden" name="repo_slug" value="${escapeHtml(r.slug)}" />
+                  <div class="field">
+                    <label>Watcher name</label>
+                    <input type="text" name="name" required placeholder="e.g. Track upstream releases" maxlength="120" />
+                  </div>
+                  <div class="field">
+                    <label>Schedule</label>
+                    <select name="schedule">
+                      <option value="daily">Daily</option>
+                      <option value="weekly">Weekly</option>
+                      <option value="manual">Manual only</option>
+                    </select>
+                  </div>
+                  <div class="field full">
+                    <label>Maintainer instructions</label>
+                    <textarea name="prompt" required placeholder="Check latest upstream release, read changelog for breaking changes, update package/hashes/configs, run tests, and open a PR."></textarea>
+                  </div>
+                  <div class="field full">
+                    <label class="toggle"><input type="checkbox" name="auto_merge" value="1" checked /> Auto-merge update PR once CI passes (requires Auto-merge bot PRs on this repo)</label>
+                  </div>
+                  <div class="field actions">
+                    <button class="btn primary sm" type="submit">Add watcher</button>
+                  </div>
+                </form>
+              </div>
+            </details>`
+      }
+    </div>
+  </li>`;
+}
+
+// ------------------------------------------------------------------ Router
+
+export function registerPrDashboardRoutes(router, { readOnly = false, refuseMutations, wantsJson }) {
+  // ---- 1. Inbox ----
   router.get("/inbox", (req, res) => {
     safeIngest();
     const base = req.adminBase;
+    const repos = ensureReposSeeded();
     const showAll = req.query.show === "all";
     const decisions = listDecisions({ status: showAll ? "all" : "pending", limit: 100 });
     const pendingCount = countPendingDecisions();
 
     const body = `
-      <div class="pwa-page">
-        ${readOnlyBanner()}
-        ${renderSyncStatusBanner()}
-        ${flash(req.query)}
-        <div class="pwa-toolbar">
-          <div>
-            <h1>Decisions Inbox ${pendingCount ? `<span class="nav-pill">${pendingCount}</span>` : ""}</h1>
-            <p class="muted small">Approvals for untrusted PRs and questions Hermes raised in the background.</p>
-          </div>
-          <div class="pwa-toolbar-actions">
-            <a class="btn secondary small" href="${base}/inbox${showAll ? "" : "?show=all"}">${showAll ? "Pending only" : "Show history"}</a>
-            ${
-              readOnly
-                ? ""
-                : `<form method="post" action="${base}/prs/action" class="inline-form">
-                    <input type="hidden" name="action" value="sync" />
-                    <input type="hidden" name="return_to" value="${base}/inbox" />
-                    <button class="btn small" type="submit">Sync PRs now</button>
-                  </form>`
-            }
-          </div>
+      ${readOnlyAlert(readOnly)}
+      ${syncStatusBanner()}
+      ${flashBanner(req.query)}
+      <div class="page-header">
+        <div>
+          <h1>Inbox ${pendingCount ? `<span class="count-pill">${pendingCount}</span>` : ""}</h1>
+          <p class="page-sub">First-time PR and issue approvals, anonymized reports, and questions Hermes raised in the background.</p>
         </div>
+        <div class="header-actions">
+          <a class="btn sm" href="${base}/inbox${showAll ? "" : "?show=all"}">${showAll ? "Pending only" : "History"}</a>
+          ${
+            readOnly
+              ? ""
+              : `<form method="post" action="${base}/prs/action" class="inline-form">
+                  <input type="hidden" name="action" value="sync" />
+                  <input type="hidden" name="return_to" value="${base}/inbox" />
+                  <button class="btn primary sm" type="submit">${icons.refresh(14)}<span>Sync now</span></button>
+                </form>`
+          }
+        </div>
+      </div>
+
+      <section class="panel">
         ${
           decisions.length
-            ? `<div class="pwa-stack">${decisions.map((d) => renderDecisionCard(d, base, { readOnly })).join("")}</div>`
-            : `<div class="pwa-empty">
-                <h2>All clear</h2>
-                <p class="muted">No pending decisions right now. When an untrusted PR opens or Hermes needs your call, it lands here and pings your phone.</p>
-                <p><a class="btn secondary small" href="${base}/prs">View Pull Requests</a> <a class="btn secondary small" href="${base}/notifications">Phone Alerts</a></p>
+            ? `<ul class="list">${decisions.map((d) => renderDecisionRow(d, base, { readOnly, repos })).join("")}</ul>`
+            : `<div class="empty-state">
+                <div class="empty-icon">${icons.check(22)}</div>
+                <h2>Inbox clear</h2>
+                <p>No approvals waiting. New PRs or issues from first-time authors, incoming reports, and Hermes questions will appear here and alert your phone.</p>
+                <div class="row-actions">
+                  <a class="btn sm" href="${base}/repos">Manage repos</a>
+                  <a class="btn sm" href="${base}/notifications">Set up phone push</a>
+                </div>
               </div>`
         }
-      </div>
+      </section>
     `;
 
     res.type("html").send(
-      adminLayout({
+      pwaLayout({
         title: "Inbox",
         basePath: base,
         readOnly,
-        wide: true,
         activeNav: "inbox",
         pendingCount,
         body,
@@ -323,19 +562,17 @@ export function registerPrDashboardRoutes(router, { readOnly = false, flash, rea
     if (!decision) return res.status(404).send("Decision not found");
     const choice = String(req.body?.choice || "").trim();
     const note = String(req.body?.note || "").trim();
+    const targetRepo = String(req.body?.target_repo || decision.repo || "").trim();
     if (!choice) return res.redirect(303, `${base}/inbox?err=${encodeURIComponent("Pick an action")}`);
 
     const payload = parseJson(decision.payload_json, {});
     const isDismiss = choice === "ignore" || choice === "dismiss";
     resolveDecision(id, { choice, note, status: isDismiss ? "dismissed" : "resolved" });
 
-    let msg = `Decision #${id} recorded (${choice}).`;
+    let msg = `Decision #${id} resolved (${choice}).`;
     try {
       if (choice === "trust_and_run" && payload.author_login) {
-        addTrustedAuthor(payload.author_login, {
-          github_id: payload.author_id || null,
-          added_by: "decision",
-        });
+        addTrustedAuthor(payload.author_login, { github_id: payload.author_id || null, added_by: "inbox" });
         syncTrustedAuthorsFile(listTrustedAuthors());
         if (decision.repo && decision.pr_number) {
           enqueuePrAssistJob({
@@ -349,7 +586,7 @@ export function registerPrDashboardRoutes(router, { readOnly = false, flash, rea
             approved: true,
           });
         }
-        msg = `Trusted @${payload.author_login} and queued PR assist for ${decision.repo}#${decision.pr_number}.`;
+        msg = `Trusted @${payload.author_login} and queued PR checks for ${decision.repo}#${decision.pr_number}.`;
       } else if (choice === "run_once" && decision.repo && decision.pr_number) {
         enqueuePrAssistJob({
           repo: decision.repo,
@@ -362,6 +599,42 @@ export function registerPrDashboardRoutes(router, { readOnly = false, flash, rea
           approved: true,
         });
         msg = `Queued one-time review & autofix for ${decision.repo}#${decision.pr_number}.`;
+      } else if (choice === "trust_and_fix_issue" && payload.author_login) {
+        addTrustedAuthor(payload.author_login, { github_id: payload.author_id || null, added_by: "inbox" });
+        syncTrustedAuthorsFile(listTrustedAuthors());
+        enqueuePrAssistJob({
+          repo: decision.repo || payload.repo,
+          issue_number: payload.issue_number || decision.pr_number,
+          action: "fix_issue",
+          decision_id: id,
+          choice,
+          note,
+          approved: true,
+        });
+        msg = `Trusted @${payload.author_login} and queued fix PR for ${decision.repo}#${payload.issue_number || decision.pr_number}.`;
+      } else if (choice === "fix_issue_once") {
+        enqueuePrAssistJob({
+          repo: decision.repo || payload.repo,
+          issue_number: payload.issue_number || decision.pr_number,
+          action: "fix_issue",
+          decision_id: id,
+          choice,
+          note,
+          approved: true,
+        });
+        msg = `Queued one-time fix PR for ${decision.repo}#${payload.issue_number || decision.pr_number}.`;
+      } else if (choice === "create_issue_and_fix") {
+        if (!targetRepo) throw new Error("Add a repository under Repos first.");
+        enqueuePrAssistJob({
+          repo: targetRepo,
+          action: "create_issue_and_fix",
+          decision_id: id,
+          choice,
+          note,
+          approved: true,
+          payload: { issue_title: payload.issue_title || decision.title, issue_body: payload.issue_body || decision.summary },
+        });
+        msg = `Queued GitHub issue creation & fix PR on ${targetRepo}.`;
       } else if (!isDismiss && decision.repo && decision.pr_number) {
         enqueuePrAssistJob({
           repo: decision.repo,
@@ -373,7 +646,7 @@ export function registerPrDashboardRoutes(router, { readOnly = false, flash, rea
           note,
           approved: true,
         });
-        msg = `Queued Hermes follow-up on ${decision.repo}#${decision.pr_number} (${choice}).`;
+        msg = `Queued follow-up on ${decision.repo}#${decision.pr_number}.`;
       }
     } catch (err) {
       return res.redirect(303, `${base}/inbox?err=${encodeURIComponent(`Decision saved, but enqueue failed: ${err.message}`)}`);
@@ -383,59 +656,70 @@ export function registerPrDashboardRoutes(router, { readOnly = false, flash, rea
     return res.redirect(303, `${base}/inbox?msg=${encodeURIComponent(msg)}`);
   });
 
-  // ---- Pull Requests ----
+  // ---- 2. Activity (PRs & Issues) ----
   router.get("/prs", (req, res) => {
     safeIngest();
     const base = req.adminBase;
+    ensureReposSeeded();
+    const tab = req.query.tab === "issues" ? "issues" : "prs";
     const showAll = req.query.state === "all";
     const prs = listPullRequests({ state: showAll ? "all" : "open", limit: 100 });
+    const issues = listGithubIssues({ state: showAll ? "all" : "open", limit: 100 });
     const pendingCount = countPendingDecisions();
     const trustedSet = effectiveTrustedAuthorSet();
-    const targets = loadTargets();
+
+    const listHtml =
+      tab === "issues"
+        ? issues.length
+          ? `<ul class="list">${issues.map((i) => renderIssueRow(i, base, { readOnly, trustedSet })).join("")}</ul>`
+          : `<div class="empty-state">
+              <div class="empty-icon">${icons.issue(22)}</div>
+              <h2>No open issues synced</h2>
+              <p>Open issues on repos with Issue autopilot enabled appear here.</p>
+            </div>`
+        : prs.length
+          ? `<ul class="list">${prs.map((p) => renderPrRow(p, base, { readOnly, trustedSet })).join("")}</ul>`
+          : `<div class="empty-state">
+              <div class="empty-icon">${icons.pr(22)}</div>
+              <h2>No open pull requests</h2>
+              <p>Click <strong>Sync now</strong> or add repositories under <a href="${base}/repos">Repos</a>.</p>
+            </div>`;
 
     const body = `
-      <div class="pwa-page">
-        ${readOnlyBanner()}
-        ${renderSyncStatusBanner()}
-        ${flash(req.query)}
-        <div class="pwa-toolbar">
-          <div>
-            <h1>Pull Requests</h1>
-            <p class="muted small">
-              Targets: ${targets.length ? targets.map((t) => `<code>${escapeHtml(t.upstream)}</code>`).join(", ") : "none configured"}
-              · Whitelisted authors: ${trustedSet.size ? [...trustedSet].map((a) => `<code>@${escapeHtml(a)}</code>`).join(", ") : "none (manual approval required)"}
-            </p>
-          </div>
-          <div class="pwa-toolbar-actions">
-            <a class="btn secondary small" href="${base}/prs${showAll ? "" : "?state=all"}">${showAll ? "Open only" : "Show closed"}</a>
-            ${
-              readOnly
-                ? ""
-                : `<form method="post" action="${base}/prs/action" class="inline-form">
-                    <input type="hidden" name="action" value="sync" />
-                    <input type="hidden" name="return_to" value="${base}/prs" />
-                    <button class="btn small" type="submit">Sync now</button>
-                  </form>`
-            }
-          </div>
+      ${readOnlyAlert(readOnly)}
+      ${syncStatusBanner()}
+      ${flashBanner(req.query)}
+      <div class="page-header">
+        <div>
+          <h1>Activity</h1>
+          <p class="page-sub">Pull requests, CI checks, AI reviews, and tracked issues across all configured repositories.</p>
         </div>
-        ${
-          prs.length
-            ? `<div class="pwa-stack">${prs.map((pr) => renderPrCard(pr, base, { readOnly, trustedSet })).join("")}</div>`
-            : `<div class="pwa-empty">
-                <h2>No pull requests tracked yet</h2>
-                <p class="muted">Click <strong>Sync now</strong> or wait for the PR Assist timer to scan your configured repos.</p>
-              </div>`
-        }
+        <div class="header-actions">
+          <div class="segmented" role="tablist">
+            <a href="${base}/prs?tab=prs${showAll ? "&state=all" : ""}" class="${tab === "prs" ? "active" : ""}">Pull Requests <span class="num">${prs.length}</span></a>
+            <a href="${base}/prs?tab=issues${showAll ? "&state=all" : ""}" class="${tab === "issues" ? "active" : ""}">Issues <span class="num">${issues.length}</span></a>
+          </div>
+          <a class="btn sm" href="${base}/prs?tab=${tab}${showAll ? "" : "&state=all"}">${showAll ? "Open only" : "Include closed"}</a>
+          ${
+            readOnly
+              ? ""
+              : `<form method="post" action="${base}/prs/action" class="inline-form">
+                  <input type="hidden" name="action" value="sync" />
+                  <input type="hidden" name="return_to" value="${base}/prs?tab=${tab}" />
+                  <button class="btn primary sm" type="submit">${icons.refresh(14)}<span>Sync</span></button>
+                </form>`
+          }
+        </div>
       </div>
+
+      <section class="panel">${listHtml}</section>
     `;
 
     res.type("html").send(
-      adminLayout({
-        title: "Pull Requests",
+      pwaLayout({
+        title: "Activity",
         basePath: base,
         readOnly,
-        wide: true,
         activeNav: "prs",
         pendingCount,
         body,
@@ -449,31 +733,220 @@ export function registerPrDashboardRoutes(router, { readOnly = false, flash, rea
     const action = String(req.body?.action || "sync").trim();
     const repo = String(req.body?.repo || "").trim();
     const prNumber = req.body?.pr_number ? Number(req.body.pr_number) : null;
+    const issueNumber = req.body?.issue_number ? Number(req.body.issue_number) : null;
     const headSha = String(req.body?.head_sha || "").trim();
     const returnTo = String(req.body?.return_to || `${base}/prs`);
     const safeReturn = returnTo.startsWith(base) ? returnTo : `${base}/prs`;
-    if (!["sync", "review", "autofix", "review_and_fix"].includes(action)) {
-      return res.redirect(303, `${safeReturn}?err=${encodeURIComponent("Unknown PR action")}`);
+    if (!["sync", "review", "autofix", "review_and_fix", "merge_pr", "fix_issue"].includes(action)) {
+      return res.redirect(303, `${safeReturn}?err=${encodeURIComponent("Unknown action")}`);
     }
     try {
       const pr = repo && prNumber ? getPullRequest(repo, prNumber) : null;
       enqueuePrAssistJob({
         repo,
         pr_number: prNumber,
+        issue_number: issueNumber,
         action,
         head_sha: headSha || pr?.head_sha || "",
         approved: action !== "sync",
       });
-      const label = action === "sync" ? "PR sync queued" : `Queued ${action} for ${repo}#${prNumber}`;
+      const label =
+        action === "sync"
+          ? "Sync queued"
+          : action === "merge_pr"
+            ? `Queued merge for ${repo}#${prNumber}`
+            : action === "fix_issue"
+              ? `Queued fix PR for ${repo}#${issueNumber}`
+              : `Queued ${action} for ${repo}#${prNumber}`;
       if (wantsJson(req)) return res.json({ ok: true, message: label });
-      return res.redirect(303, `${safeReturn}?msg=${encodeURIComponent(label)}`);
+      const sep = safeReturn.includes("?") ? "&" : "?";
+      return res.redirect(303, `${safeReturn}${sep}msg=${encodeURIComponent(label)}`);
     } catch (err) {
       if (wantsJson(req)) return res.status(400).json({ ok: false, error: err.message });
-      return res.redirect(303, `${safeReturn}?err=${encodeURIComponent(err.message)}`);
+      const sep = safeReturn.includes("?") ? "&" : "?";
+      return res.redirect(303, `${safeReturn}${sep}err=${encodeURIComponent(err.message)}`);
     }
   });
 
-  // ---- Trusted Authors Whitelist ----
+  // ---- 3. Repositories & Update Watchers ----
+  router.get("/repos", (req, res) => {
+    safeIngest();
+    const base = req.adminBase;
+    const repos = ensureReposSeeded();
+    const allWatchers = listWatchers();
+    const watchersByRepo = new Map();
+    for (const w of allWatchers) {
+      const k = w.repo_slug.toLowerCase();
+      if (!watchersByRepo.has(k)) watchersByRepo.set(k, []);
+      watchersByRepo.get(k).push(w);
+    }
+    const pendingCount = countPendingDecisions();
+
+    const addForm = readOnly
+      ? ""
+      : `<section class="panel">
+          <div class="panel-head"><h2 class="panel-title">Add repository</h2></div>
+          <div class="panel-body">
+            <form method="post" action="${base}/repos/add" class="form-grid">
+              <div class="field">
+                <label>Repository (owner/repo)</label>
+                <input type="text" name="slug" required placeholder="e.g. madebydamo/neo or NixOS/nixpkgs" pattern="[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+" />
+              </div>
+              <div class="field">
+                <label>Fork (optional, for external repos)</label>
+                <input type="text" name="fork_slug" placeholder="e.g. heimcloud/nixpkgs" />
+              </div>
+              <div class="field">
+                <label>Base branch (optional)</label>
+                <input type="text" name="base_ref" placeholder="auto-detect default branch" />
+              </div>
+              <div class="field">
+                <label>Merge method</label>
+                <select name="auto_merge_method">
+                  <option value="rebase">Rebase</option>
+                  <option value="squash">Squash</option>
+                  <option value="merge">Merge commit</option>
+                </select>
+              </div>
+              <div class="field full">
+                <div class="toggle-grid">
+                  <label class="toggle"><input type="checkbox" name="enabled" value="1" checked /> Active</label>
+                  <label class="toggle"><input type="checkbox" name="pr_review" value="1" checked /> PR review</label>
+                  <label class="toggle"><input type="checkbox" name="pr_autofix" value="1" checked /> PR autofix</label>
+                  <label class="toggle"><input type="checkbox" name="issue_autopilot" value="1" checked /> Issue autopilot</label>
+                  <label class="toggle"><input type="checkbox" name="auto_merge_bot" value="1" /> Auto-merge bot update PRs when CI passes</label>
+                </div>
+              </div>
+              <div class="field actions">
+                <button class="btn primary sm" type="submit">${icons.plus(14)}<span>Add repository</span></button>
+              </div>
+            </form>
+          </div>
+        </section>`;
+
+    const body = `
+      ${readOnlyAlert(readOnly)}
+      ${syncStatusBanner()}
+      ${flashBanner(req.query)}
+      <div class="page-header">
+        <div>
+          <h1>Repositories</h1>
+          <p class="page-sub">Connect any GitHub repository and schedule automated update watchers with zero Nix rebuilds.</p>
+        </div>
+      </div>
+
+      ${addForm}
+
+      <section class="panel">
+        <div class="panel-head"><h2 class="panel-title">Connected Repositories (${repos.length})</h2></div>
+        ${
+          repos.length
+            ? `<ul class="list">${repos
+                .map((r) => renderRepoRow(r, watchersByRepo.get(r.slug.toLowerCase()) || [], base, { readOnly }))
+                .join("")}</ul>`
+            : `<div class="empty-state">
+                <div class="empty-icon">${icons.repo(22)}</div>
+                <h2>No repositories connected</h2>
+                <p>Add any GitHub repository above to enable PR reviews, issue autopilot, and automated changelog update PRs.</p>
+              </div>`
+        }
+      </section>
+    `;
+
+    res.type("html").send(
+      pwaLayout({
+        title: "Repositories",
+        basePath: base,
+        readOnly,
+        activeNav: "repos",
+        pendingCount,
+        body,
+      }),
+    );
+  });
+
+  router.post("/repos/add", (req, res) => {
+    const base = req.adminBase;
+    if (refuseMutations(res, base)) return;
+    try {
+      const b = req.body || {};
+      const saved = upsertRepository({
+        slug: b.slug,
+        fork_slug: b.fork_slug || null,
+        base_ref: b.base_ref || null,
+        enabled: b.enabled === "1" || b.enabled === "true" || b.enabled === true,
+        pr_review: b.pr_review === "1" || b.pr_review === "true" || b.pr_review === true,
+        pr_autofix: b.pr_autofix === "1" || b.pr_autofix === "true" || b.pr_autofix === true,
+        issue_autopilot: b.issue_autopilot === "1" || b.issue_autopilot === "true" || b.issue_autopilot === true,
+        auto_merge_bot: b.auto_merge_bot === "1" || b.auto_merge_bot === "true" || b.auto_merge_bot === true,
+        auto_merge_human: b.auto_merge_human === "1" || b.auto_merge_human === "true" || b.auto_merge_human === true,
+        auto_merge_method: b.auto_merge_method || "rebase",
+        custom_instructions: b.custom_instructions || "",
+      });
+      syncReposFile(listRepositories());
+      return res.redirect(303, `${base}/repos?msg=${encodeURIComponent(`Saved ${saved.slug}`)}`);
+    } catch (err) {
+      return res.redirect(303, `${base}/repos?err=${encodeURIComponent(err.message)}`);
+    }
+  });
+
+  router.post("/repos/delete", (req, res) => {
+    const base = req.adminBase;
+    if (refuseMutations(res, base)) return;
+    const slug = String(req.body?.slug || "").trim();
+    if (slug) {
+      deleteRepository(slug);
+      syncReposFile(listRepositories());
+      syncWatchersFile(listWatchers());
+    }
+    return res.redirect(303, `${base}/repos?msg=${encodeURIComponent(`Removed ${slug}`)}`);
+  });
+
+  router.post("/watchers/add", (req, res) => {
+    const base = req.adminBase;
+    if (refuseMutations(res, base)) return;
+    try {
+      const b = req.body || {};
+      const w = createWatcher({
+        repo_slug: b.repo_slug,
+        name: b.name,
+        schedule: b.schedule || "daily",
+        prompt: b.prompt,
+        auto_merge: b.auto_merge === "1" || b.auto_merge === "true" || b.auto_merge === true,
+      });
+      syncWatchersFile(listWatchers());
+      return res.redirect(303, `${base}/repos?msg=${encodeURIComponent(`Added watcher "${w.name}"`)}`);
+    } catch (err) {
+      return res.redirect(303, `${base}/repos?err=${encodeURIComponent(err.message)}`);
+    }
+  });
+
+  router.post("/watchers/run", (req, res) => {
+    const base = req.adminBase;
+    if (refuseMutations(res, base)) return;
+    try {
+      const wid = Number(req.body?.watcher_id);
+      if (!Number.isInteger(wid) || wid < 1) throw new Error("Invalid watcher id");
+      syncWatchersFile(listWatchers());
+      enqueuePrAssistJob({ action: "run_watcher", watcher_id: wid, approved: true });
+      return res.redirect(303, `${base}/repos?msg=${encodeURIComponent(`Queued watcher #${wid}`)}`);
+    } catch (err) {
+      return res.redirect(303, `${base}/repos?err=${encodeURIComponent(err.message)}`);
+    }
+  });
+
+  router.post("/watchers/delete", (req, res) => {
+    const base = req.adminBase;
+    if (refuseMutations(res, base)) return;
+    const wid = Number(req.body?.watcher_id);
+    if (Number.isInteger(wid) && wid > 0) {
+      deleteWatcher(wid);
+      syncWatchersFile(listWatchers());
+    }
+    return res.redirect(303, `${base}/repos?msg=${encodeURIComponent("Watcher removed")}`);
+  });
+
+  // ---- 4. Phone Alerts & Trusted Authors ----
   router.post("/trusted-authors/add", (req, res) => {
     const base = req.adminBase;
     if (refuseMutations(res, base)) return;
@@ -486,7 +959,7 @@ export function registerPrDashboardRoutes(router, { readOnly = false, flash, rea
     }
     addTrustedAuthor(login, { github_id: Number.isInteger(githubId) && githubId > 0 ? githubId : null, added_by: "admin" });
     syncTrustedAuthorsFile(listTrustedAuthors());
-    return res.redirect(303, `${safeReturn}?msg=${encodeURIComponent(`Added @${login.toLowerCase()} to trusted authors`)}`);
+    return res.redirect(303, `${safeReturn}?msg=${encodeURIComponent(`Trusted @${login.toLowerCase()}`)}`);
   });
 
   router.post("/trusted-authors/remove", (req, res) => {
@@ -499,10 +972,9 @@ export function registerPrDashboardRoutes(router, { readOnly = false, flash, rea
       removeTrustedAuthor(login);
       syncTrustedAuthorsFile(listTrustedAuthors());
     }
-    return res.redirect(303, `${safeReturn}?msg=${encodeURIComponent(`Removed @${login.toLowerCase()} from runtime whitelist`)}`);
+    return res.redirect(303, `${safeReturn}?msg=${encodeURIComponent(`Removed @${login.toLowerCase()}`)}`);
   });
 
-  // ---- Notifications & Trusted Authors Settings ----
   router.get("/notifications", (req, res) => {
     safeIngest();
     const base = req.adminBase;
@@ -512,98 +984,110 @@ export function registerPrDashboardRoutes(router, { readOnly = false, flash, rea
     const dbTrusted = listTrustedAuthors();
 
     const devicesHtml = subs.length
-      ? `<ul class="device-list">${subs
+      ? `<ul class="list">${subs
           .map(
-            (s) => `<li class="device-row">
-              <div>
-                <strong>${escapeHtml(s.label || "Browser device")}</strong>
-                <div class="muted small mono">${escapeHtml(s.endpoint.slice(0, 64))}…</div>
-                <div class="muted small">Added ${escapeHtml(s.created_at || "")}${s.last_sent_at ? ` · Last push ${escapeHtml(s.last_sent_at)}` : ""}${s.last_error ? ` · <span class="err-text">${escapeHtml(s.last_error)}</span>` : ""}</div>
+            (s) => `<li class="list-row">
+              <div class="row-top">
+                <div>
+                  <strong>${escapeHtml(s.label || "Browser device")}</strong>
+                  <div class="row-meta">
+                    <span class="mono">${escapeHtml(s.endpoint.slice(0, 56))}…</span>
+                    ${s.last_sent_at ? `<span>Last push ${escapeHtml(shortDate(s.last_sent_at))}</span>` : ""}
+                    ${s.last_error ? badge(s.last_error, "err") : ""}
+                  </div>
+                </div>
+                ${
+                  readOnly
+                    ? ""
+                    : `<form method="post" action="${base}/notifications/subscriptions/${s.id}/delete">
+                        <button class="btn sm ghost" type="submit" aria-label="Remove device">${icons.trash(15)}</button>
+                      </form>`
+                }
               </div>
-              ${
-                readOnly
-                  ? ""
-                  : `<form method="post" action="${base}/notifications/subscriptions/${s.id}/delete">
-                      <button class="btn secondary small" type="submit">Remove</button>
-                    </form>`
-              }
             </li>`,
           )
           .join("")}</ul>`
-      : `<p class="muted small">No devices registered yet. Tap <strong>Enable notifications on this device</strong> above.</p>`;
+      : `<div class="panel-body"><p class="page-sub">No devices subscribed yet. Tap <strong>Enable push on this device</strong> above after adding Autofix to your Home Screen.</p></div>`;
+
+    const trustedRows = dbTrusted.length
+      ? `<ul class="list">${dbTrusted
+          .map(
+            (a) => `<li class="list-row">
+              <div class="row-top">
+                <div class="row-meta" style="margin-top:0">
+                  <strong>@${escapeHtml(a.login)}</strong>
+                  ${a.github_id ? `<span class="mono">id:${a.github_id}</span>` : ""}
+                  ${badge(a.added_by || "inbox", "muted")}
+                </div>
+                ${
+                  readOnly
+                    ? ""
+                    : `<form method="post" action="${base}/trusted-authors/remove">
+                        <input type="hidden" name="login" value="${escapeHtml(a.login)}" />
+                        <button class="btn sm ghost" type="submit" aria-label="Remove @${escapeHtml(a.login)}">${icons.trash(14)}</button>
+                      </form>`
+                }
+              </div>
+            </li>`,
+          )
+          .join("")}</ul>`
+      : `<div class="panel-body"><p class="page-sub">No trusted authors yet. When someone opens a PR or issue for the first time, tap <strong>Trust &amp; run</strong> in the Inbox.</p></div>`;
 
     const body = `
-      <div class="pwa-page">
-        ${readOnlyBanner()}
-        ${renderSyncStatusBanner()}
-        ${flash(req.query)}
-        <h1>Phone &amp; Alerts</h1>
-
-        <section class="pwa-card" data-push-panel data-admin-base="${escapeHtml(base)}">
-          <div class="pwa-card-head">
-            <h2 class="pwa-card-title">Mobile Push Notifications (PWA)</h2>
-            <span class="badge muted" data-push-status>Checking browser…</span>
-          </div>
-          <p class="pwa-card-body">Install this app on your phone (Share → Add to Home Screen on iOS, or Install App on Android), then enable push notifications here. You will get an alert whenever an untrusted PR arrives, autofix updates a PR, or Hermes needs a decision.</p>
-          <div class="decision-actions">
-            <button type="button" class="btn" data-push-enable ${readOnly ? "disabled" : ""}>Enable notifications on this device</button>
-            <button type="button" class="btn secondary" data-push-disable hidden ${readOnly ? "disabled" : ""}>Disable on this device</button>
-            <button type="button" class="btn secondary" data-push-test ${readOnly || !subs.length ? "disabled" : ""}>Send test notification</button>
-          </div>
-        </section>
-
-        <section class="pwa-card">
-          <h2 class="pwa-card-title">Connected Devices (${subs.length})</h2>
-          ${devicesHtml}
-        </section>
-
-        <section class="pwa-card">
-          <h2 class="pwa-card-title">Trusted PR Authors Whitelist</h2>
-          <p class="pwa-card-body">Only pull requests from these GitHub logins run CI checks, AI review, and autofix automatically. PRs from everyone else wait in the Inbox for your approval.</p>
-          ${
-            nixTrusted.length
-              ? `<p class="small"><strong>Static overrides:</strong> ${nixTrusted.map((l) => `<span class="badge ok">@${escapeHtml(l)}</span>`).join(" ")}</p>`
-              : ""
-          }
-          <div class="trusted-list">
-            ${
-              dbTrusted.length
-                ? dbTrusted
-                    .map(
-                      (a) => `<div class="trusted-row">
-                        <span><strong>@${escapeHtml(a.login)}</strong> ${a.github_id ? `<span class="muted small mono">id:${a.github_id}</span>` : ""} <span class="muted small">(${escapeHtml(a.added_by)})</span></span>
-                        ${
-                          readOnly
-                            ? ""
-                            : `<form method="post" action="${base}/trusted-authors/remove" class="inline-form">
-                                <input type="hidden" name="login" value="${escapeHtml(a.login)}" />
-                                <button class="btn secondary small" type="submit">Remove</button>
-                              </form>`
-                        }
-                      </div>`,
-                    )
-                    .join("")
-                : `<p class="muted small">No runtime trusted authors added from the dashboard yet.</p>`
-            }
-          </div>
-          ${
-            readOnly
-              ? ""
-              : `<form method="post" action="${base}/trusted-authors/add" class="trusted-add-form">
-                  <input type="text" name="login" placeholder="GitHub username (e.g. madebydamo)" required pattern="[A-Za-z0-9][A-Za-z0-9-]{0,38}" />
-                  <button class="btn small" type="submit">Add trusted author</button>
-                </form>`
-          }
-        </section>
+      ${readOnlyAlert(readOnly)}
+      ${syncStatusBanner()}
+      ${flashBanner(req.query)}
+      <div class="page-header">
+        <div>
+          <h1>Alerts &amp; Trust</h1>
+          <p class="page-sub">Mobile push notifications and GitHub authors allowed to run automated checks without waiting for approval.</p>
+        </div>
       </div>
+
+      <section class="panel" data-push-panel data-admin-base="${escapeHtml(base)}">
+        <div class="panel-head">
+          <h2 class="panel-title">Phone Push Notifications</h2>
+          <span class="badge muted" data-push-status>Checking…</span>
+        </div>
+        <div class="panel-body">
+          <p class="page-sub" style="margin-top:0">On iPhone: tap Share → Add to Home Screen, then open Autofix from your Home Screen and enable notifications. On Android or desktop, enable directly below.</p>
+          <div class="row-actions">
+            <button type="button" class="btn primary sm" data-push-enable ${readOnly ? "disabled" : ""}>${icons.bell(15)}<span>Enable push on this device</span></button>
+            <button type="button" class="btn sm" data-push-disable hidden ${readOnly ? "disabled" : ""}>Disable on this device</button>
+            <button type="button" class="btn sm" data-push-test ${readOnly || !subs.length ? "disabled" : ""}>Send test push</button>
+          </div>
+        </div>
+        ${devicesHtml}
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Trusted GitHub Authors (${dbTrusted.length + nixTrusted.length})</h2>
+        </div>
+        ${
+          nixTrusted.length
+            ? `<div class="panel-body" style="border-bottom:1px solid var(--border)"><div class="row-meta" style="margin-top:0"><span>Static:</span>${nixTrusted.map((l) => badge(`@${l}`, "ok")).join(" ")}</div></div>`
+            : ""
+        }
+        ${trustedRows}
+        ${
+          readOnly
+            ? ""
+            : `<div class="panel-body" style="border-top:1px solid var(--border)">
+                <form method="post" action="${base}/trusted-authors/add" class="inline-form">
+                  <input type="text" name="login" placeholder="GitHub username" required pattern="[A-Za-z0-9][A-Za-z0-9-]{0,38}" />
+                  <button class="btn sm" type="submit">${icons.plus(14)}<span>Add author</span></button>
+                </form>
+              </div>`
+        }
+      </section>
     `;
 
     res.type("html").send(
-      adminLayout({
-        title: "Phone & Alerts",
+      pwaLayout({
+        title: "Alerts & Trust",
         basePath: base,
         readOnly,
-        wide: true,
         activeNav: "notifications",
         pendingCount,
         body,
@@ -658,8 +1142,8 @@ export function registerPrDashboardRoutes(router, { readOnly = false, flash, rea
     if (readOnly) return res.status(403).json({ ok: false, error: "read_only" });
     try {
       const result = await notifyAll({
-        title: "Neo Autofix connected",
-        body: "Push notifications are active on this device.",
+        title: "Autofix push connected",
+        body: "Alerts and Inbox decisions will arrive on this device.",
         url: "/admin/inbox",
         tag: "autofix-test",
       });

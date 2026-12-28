@@ -111,7 +111,7 @@ test("PWA manifest, service worker, inbox, PRs, notifications, and decision flow
     const inboxHtml = await inboxRes.text();
     assert.match(inboxHtml, /Approve AI review for madebydamo\/neo#40/);
     assert.match(inboxHtml, /manifest\.webmanifest/);
-    assert.match(inboxHtml, /bottom-tabs/);
+    assert.match(inboxHtml, /bottom-nav/);
 
     const prsRes = await fetch(`${baseUrl}/admin/prs`);
     assert.equal(prsRes.status, 200);
@@ -171,6 +171,49 @@ test("PWA manifest, service worker, inbox, PRs, notifications, and decision flow
     assert.match(notifHtml, /iPhone/);
     assert.match(notifHtml, /@madebydamo/);
     assert.match(notifHtml, /@juanuan25/);
+
+    // 6. Repos & Watchers UI management (zero Nix rebuilds)
+    const addRepo = await fetch(`${baseUrl}/admin/repos/add`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        slug: "NixOS/nixpkgs",
+        fork_slug: "heimcloud/nixpkgs",
+        enabled: "1",
+        pr_review: "1",
+        pr_autofix: "1",
+        issue_autopilot: "1",
+        auto_merge_bot: "1",
+        auto_merge_method: "squash",
+      }),
+    });
+    assert.equal(addRepo.status, 303);
+    const reposFile = JSON.parse(fs.readFileSync(path.join(dir, "state", "repos.json"), "utf8"));
+    assert.ok(reposFile.repositories.some((r) => r.slug === "NixOS/nixpkgs" && r.auto_merge_bot === true));
+
+    const addWatcher = await fetch(`${baseUrl}/admin/watchers/add`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        repo_slug: "NixOS/nixpkgs",
+        name: "Track upstream release",
+        schedule: "daily",
+        prompt: "Check changelog and update package",
+        auto_merge: "1",
+      }),
+    });
+    assert.equal(addWatcher.status, 303);
+    const watchersFile = JSON.parse(fs.readFileSync(path.join(dir, "state", "watchers.json"), "utf8"));
+    assert.equal(watchersFile.watchers.length, 1);
+    assert.equal(watchersFile.watchers[0].name, "Track upstream release");
+
+    const reposRes = await fetch(`${baseUrl}/admin/repos`);
+    assert.equal(reposRes.status, 200);
+    const reposHtml = await reposRes.text();
+    assert.match(reposHtml, /NixOS\/nixpkgs/);
+    assert.match(reposHtml, /Track upstream release/);
   });
 });
 
@@ -213,7 +256,7 @@ test("v2 to v3 migration preserves existing incident columns and creates PR assi
       { cwd: new URL("..", import.meta.url).pathname, env: { ...process.env, OPS_DB_PATH: dbFile }, encoding: "utf8" },
     );
     const parsed = JSON.parse(out.trim());
-    assert.equal(parsed.ver, 3);
+    assert.equal(parsed.ver, 4);
     assert.equal(parsed.inc.compare_url, "https://github.com/a/b/compare/x");
     assert.equal(parsed.inc.title, "My Title");
     assert.equal(parsed.inc.source, "admin");
