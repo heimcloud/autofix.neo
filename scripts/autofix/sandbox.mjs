@@ -101,7 +101,9 @@ export function prepareEphemeralHermesHome({
 }) {
   const hermesHome = path.join(scratchDir, "hermes-home");
   const skillsDest = path.join(hermesHome, "skills");
-  fs.mkdirSync(skillsDest, { recursive: true, mode: 0o700 });
+  for (const sub of ["skills", "cron", "sessions", "logs", "memories", "plugins"]) {
+    fs.mkdirSync(path.join(hermesHome, sub), { recursive: true, mode: 0o700 });
+  }
 
   if (sourceHermesHome && fs.existsSync(sourceHermesHome)) {
     // 1. Copy auth.json (OAuth tokens for the LLM provider only)
@@ -152,7 +154,6 @@ export function buildSandboxEnv({
     PATH: baseEnv.PATH || "/run/current-system/sw/bin:/usr/bin:/bin",
     HOME: workHome,
     HERMES_HOME: hermesHome,
-    HERMES_MANAGED: "true",
     TMPDIR: "/tmp",
     LANG: baseEnv.LANG || "C.UTF-8",
     LC_ALL: baseEnv.LC_ALL || "C.UTF-8",
