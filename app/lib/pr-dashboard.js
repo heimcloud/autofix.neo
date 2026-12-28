@@ -12,6 +12,8 @@
  *  - POST /api/push/unsubscribe       Remove browser PushSubscription
  *  - POST /api/push/test              Send a test Web Push to all subscribed devices
  */
+import fs from "node:fs";
+import path from "node:path";
 import { adminLayout, escapeHtml } from "./layout.js";
 import {
   listDecisions,
@@ -28,7 +30,7 @@ import {
   addTrustedAuthor,
   removeTrustedAuthor,
 } from "./db.js";
-import { enqueuePrAssistJob, syncTrustedAuthorsFile } from "./queue.js";
+import { enqueuePrAssistJob, syncTrustedAuthorsFile, getDataDir } from "./queue.js";
 import { ingestResultsDir } from "./results.js";
 import { getOrCreateVapidKeys, notifyAll } from "./web-push.js";
 import { loadTargets, LOGIN_RE } from "./targets.js";
@@ -100,6 +102,25 @@ function safeIngest() {
     ingestResultsDir();
   } catch (err) {
     console.error("[pr-dashboard] ingestResultsDir", err);
+  }
+}
+
+function renderSyncStatusBanner() {
+  try {
+    const file = path.join(getDataDir(), "state", "pr-assist-status.json");
+    const st = JSON.parse(fs.readFileSync(file, "utf8"));
+    const msgs = [];
+    if (st?.token_error) {
+      msgs.push(
+        `<strong>GitHub token issue:</strong> ${escapeHtml(st.token_error)}. Public PRs still sync read-only, but commenting and pushing fixes need a valid classic PAT (<code>public_repo</code>) for the bot account in Neo → Services → Autofix → GitHub → Token.`,
+      );
+    }
+    if (Array.isArray(st?.errors) && st.errors.length) {
+      msgs.push(`<strong>PR sync errors:</strong> ${escapeHtml(st.errors.join("; "))}`);
+    }
+    return msgs.map((m) => `<div class="alert warn">${m}</div>`).join("");
+  } catch {
+    return "";
   }
 }
 
@@ -249,6 +270,7 @@ export function registerPrDashboardRoutes(router, { readOnly = false, flash, rea
     const body = `
       <div class="pwa-page">
         ${readOnlyBanner()}
+        ${renderSyncStatusBanner()}
         ${flash(req.query)}
         <div class="pwa-toolbar">
           <div>
@@ -374,6 +396,7 @@ export function registerPrDashboardRoutes(router, { readOnly = false, flash, rea
     const body = `
       <div class="pwa-page">
         ${readOnlyBanner()}
+        ${renderSyncStatusBanner()}
         ${flash(req.query)}
         <div class="pwa-toolbar">
           <div>
@@ -512,6 +535,7 @@ export function registerPrDashboardRoutes(router, { readOnly = false, flash, rea
     const body = `
       <div class="pwa-page">
         ${readOnlyBanner()}
+        ${renderSyncStatusBanner()}
         ${flash(req.query)}
         <h1>Phone &amp; Alerts</h1>
 

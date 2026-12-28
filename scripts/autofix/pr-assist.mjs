@@ -783,15 +783,20 @@ export function runPrAssist(cfg = prAssistConfig()) {
 
   const manualResults = drainManualJobs(cfg);
   const summary = [];
+  let lastTokenError = null;
+  const syncErrors = [];
 
   for (const target of cfg.targets) {
     const listRes = callPrApi(cfg, {
       method: "GET",
       path: `/repos/${target.upstream}/pulls?state=open&per_page=30`,
     });
+    if (listRes.token_error) lastTokenError = listRes.token_error;
     if (!listRes.ok || listRes.status !== 200 || !Array.isArray(listRes.data)) {
-      log(`skip ${target.upstream}: failed to list open PRs (${listRes.reason || listRes.error || `HTTP ${listRes.status}`})`);
-      summary.push({ repo: target.upstream, error: listRes.reason || listRes.error || `HTTP ${listRes.status}` });
+      const errMsg = listRes.reason || listRes.error || `HTTP ${listRes.status}`;
+      log(`skip ${target.upstream}: failed to list open PRs (${errMsg})`);
+      syncErrors.push(`${target.upstream}: ${errMsg}`);
+      summary.push({ repo: target.upstream, error: errMsg });
       continue;
     }
 
@@ -882,6 +887,23 @@ export function runPrAssist(cfg = prAssistConfig()) {
       pull_requests: syncedPrs,
       decisions,
     });
+  }
+
+  try {
+    const statusFile = path.join(cfg.dataDir, "state", "pr-assist-status.json");
+    fs.mkdirSync(path.dirname(statusFile), { recursive: true });
+    atomicWriteJson(
+      statusFile,
+      {
+        synced_at: new Date().toISOString(),
+        token_error: lastTokenError,
+        errors: syncErrors,
+        pr_count: summary.length,
+      },
+      0o660,
+    );
+  } catch {
+    /* best effort */
   }
 
   return { manual: manualResults, prs: summary };

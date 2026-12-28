@@ -313,16 +313,17 @@ export function readToken(file) {
 }
 
 async function call(base, token, method, apiPath, body) {
+  const headers = {
+    accept: "application/vnd.github+json",
+    "x-github-api-version": "2022-11-28",
+    "user-agent": "neo-autofix",
+    ...(body !== undefined ? { "content-type": "application/json" } : {}),
+  };
+  if (token) headers.authorization = `Bearer ${token}`;
   const res = await fetch(base + apiPath, {
     method,
     redirect: "error",
-    headers: {
-      authorization: `Bearer ${token}`,
-      accept: "application/vnd.github+json",
-      "x-github-api-version": "2022-11-28",
-      "user-agent": "neo-autofix",
-      ...(body !== undefined ? { "content-type": "application/json" } : {}),
-    },
+    headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(30000),
   });
@@ -430,6 +431,16 @@ export async function handle(req, env = process.env) {
     }
   }
   const r = await call(base, token, method, String(req.path), req.body === undefined || method === "GET" ? undefined : req.body);
+  // Read-only PR assist fallback: if the bot PAT expired (HTTP 401), retry public GETs
+  // unauthenticated and flag token_error so the dashboard warns the operator while still
+  // syncing open PRs and CI check status.
+  const prAssistOn = ["1", "true", "yes", "on"].includes(String(env.OPS_PR_ASSIST || "").toLowerCase());
+  if (prAssistOn && method === "GET" && !ck.needsOwnership && r.status === 401) {
+    const pub = await call(base, null, "GET", String(req.path));
+    if (pub.status >= 200 && pub.status < 300) {
+      return { code: 0, out: { ok: true, status: pub.status, data: pub.data, token_error: "GitHub token rejected (HTTP 401)" } };
+    }
+  }
   return { code: 0, out: { ok: true, status: r.status, data: r.data } };
 }
 
