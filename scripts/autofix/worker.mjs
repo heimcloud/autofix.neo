@@ -75,6 +75,7 @@ import {
   requestReview,
   botLoginOf,
 } from "./pr.mjs";
+import { prAssistConfig, runPrAssist } from "./pr-assist.mjs";
 
 const WORKER_FILE = fileURLToPath(import.meta.url);
 /** A job whose run died this many times (claims without a finish) is quarantined. */
@@ -2897,8 +2898,18 @@ export function prPollLine(o) {
 
 export function main(argv = process.argv.slice(2)) {
   if (argv.includes("-h") || argv.includes("--help")) {
-    console.error("usage: neo-autofix-worker [--once] | --push-pending <job scratch dir> | --kick | --pr-poll | --check-token");
+    console.error("usage: neo-autofix-worker [--once] | --push-pending <job scratch dir> | --kick | --pr-poll | --pr-assist | --check-token");
     return 2;
+  }
+  if (argv.includes("--pr-assist")) {
+    try {
+      const out = runPrAssist(prAssistConfig());
+      if (out.skipped) log(`pr-assist: skipped (${out.skipped})`);
+      else log(`pr-assist: processed ${out.prs?.length || 0} PR(s), ${out.manual?.length || 0} manual job(s)`);
+    } catch (err) {
+      console.error(`neo-autofix-worker: pr-assist failed: ${err.message || err}`);
+    }
+    return 0;
   }
   if (argv.includes("--check-token")) {
     const used = loadUnitEnv();

@@ -63,6 +63,10 @@
         enable = true;
         reviewers = ["example-upstream"];
       };
+      prAssist = {
+        enable = true;
+        trustedAuthors = ["example-upstream"];
+      };
     };
     on = mkHost (lib.recursiveUpdate base {
       services.autofix = {
@@ -119,8 +123,19 @@
           j.OPS_AUTOFIX_PR == "1" && j.OPS_REDACT_PATTERNS == "ZZ[0-9]{8}" && j.OPS_DATA_DIR == "/var/neo/DATA/AppData/autofix" && j.OPS_PR_REVIEWERS == "example-upstream" && !(lib.any (k: lib.hasInfix "TOKEN=" k) (lib.attrNames j)))
       ]
       ["on: public reports on by default" (onEnv.OPS_PUBLIC_REPORTS == "true")]
-      ["off: public reports switch" ((bad {services.autofix = {enabled = true; publicReports.enable = false;};}).config.virtualisation.oci-containers.containers.autofix.environment.OPS_PUBLIC_REPORTS == "false")]
+      [
+        "off: public reports switch"
+        ((bad {
+            services.autofix = {
+              enabled = true;
+              publicReports.enable = false;
+            };
+          }).config.virtualisation.oci-containers.containers.autofix.environment.OPS_PUBLIC_REPORTS
+          == "false")
+      ]
       ["on: neo-autofix-check installed" (lib.any (p: (p.name or "") == "neo-autofix-check") oc.environment.systemPackages)]
+      ["on: prAssist env + units" (onEnv.OPS_PR_ASSIST == "true" && onEnv.OPS_PR_ASSIST_TRUSTED_AUTHORS == "example-upstream" && (oc.systemd.services ? neo-autofix-pr-assist) && (oc.systemd.timers ? neo-autofix-pr-assist) && (oc.systemd.paths ? neo-autofix-pr-assist))]
+      ["on: sandbox + Neo dev tools in extraPackages" (lib.any (p: lib.hasInfix "bubblewrap" (p.name or "")) oc.neo.services.autofix.autofix.extraPackages && lib.any (p: lib.hasInfix "alejandra" (p.name or "")) oc.neo.services.autofix.autofix.extraPackages)]
       # --- off
       ["off: no container" (!(off.config.virtualisation.oci-containers.containers ? autofix))]
       ["off: no worker" (!(off.config.systemd.services ? neo-autofix-worker))]

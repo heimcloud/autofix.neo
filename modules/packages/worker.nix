@@ -9,7 +9,7 @@
     # relative imports (../../app/lib/*.js) resolve in the store too. No
     # symlinks: app/lib is the one copy of the shared modules.
     shared = ["redact.js" "compare.js" "queue-control.js" "lab-checks.js" "targets.js" "pr-title.js"];
-    scripts = ["worker.mjs" "labtest.mjs" "pr.mjs" "pr-wrapper.mjs" "push-guard.mjs"];
+    scripts = ["worker.mjs" "labtest.mjs" "pr.mjs" "pr-wrapper.mjs" "push-guard.mjs" "sandbox.mjs" "pr-push.mjs" "pr-assist.mjs"];
     workerSrc = pkgs.runCommand "neo-autofix-worker-src" {} ''
       mkdir -p $out/scripts/autofix $out/app/lib
       ${lib.concatMapStrings (f: "cp ${../../scripts/autofix + "/${f}"} $out/scripts/autofix/${f}\n") scripts}
@@ -44,9 +44,17 @@
         exec ${pkgs.nodejs_22}/bin/node ${workerSrc}/scripts/autofix/pr-wrapper.mjs "$@"
       '';
     };
+    # Host-side PR autofix push helper (runs outside the Hermes sandbox).
+    prPush = pkgs.writeShellApplication {
+      name = "neo-autofix-pr-push";
+      runtimeInputs = [pkgs.nodejs_22 pkgs.git pkgs.coreutils];
+      text = ''
+        exec ${pkgs.nodejs_22}/bin/node ${workerSrc}/scripts/autofix/pr-push.mjs "$@"
+      '';
+    };
     neo-autofix-worker = pkgs.symlinkJoin {
       name = "neo-autofix-worker";
-      paths = [worker labtest prWrapper];
+      paths = [worker labtest prWrapper prPush];
     };
   in {
     packages = {

@@ -21,6 +21,7 @@
       triageOn = autofixOn && af.triage.enable;
       fixOn = autofixOn && af.fix.enable;
       prOn = fixOn && af.pr.enable;
+      prAssistOn = autofixOn && af.prAssist.enable;
       autoTriage = triageOn && af.triage.autoEnqueue;
       boolStr = b:
         if b
@@ -52,6 +53,7 @@
         "queue/push"
         "queue/lab"
         "queue/pr"
+        "queue/pr-assist"
         "queue/processing"
         "queue/done"
         "queue/failed"
@@ -120,6 +122,8 @@
               OPS_TARGETS = builtins.toJSON targets;
               # PR loop: "Skip lab" queues a draft PR, "Open the PR now", validation button.
               OPS_AUTOFIX_PR = boolStr prOn;
+              OPS_PR_ASSIST = boolStr prAssistOn;
+              OPS_PR_ASSIST_TRUSTED_AUTHORS = concatStringsSep "," af.prAssist.trustedAuthors;
               ADMIN_ENABLED = boolStr cfg.admin.enabled;
               ADMIN_PATH = adminPath;
               ADMIN_READ_ONLY = boolStr cfg.admin.readOnly;

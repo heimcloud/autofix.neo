@@ -50,7 +50,13 @@ import { findIdentifierHits, getExtraRedactSlugs } from "../../app/lib/redact.js
 
 export const CODEOWNERS_PATHS = ["CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"];
 export const BRANCH_RE = /^(fix|ops)\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/;
+export const ASSIST_MARKERS = ["<!-- neo-ai-review -->", "<!-- neo-pr-autofix -->"];
 const MAX_BODY = 60000;
+
+function hasAssistMarker(text) {
+  const s = String(text || "");
+  return ASSIST_MARKERS.some((m) => s.includes(m));
+}
 
 export class Refused extends Error {}
 const refuse = (msg) => {
@@ -214,15 +220,38 @@ export function checkRequest(req, { targets = loadTargets() } = {}) {
       allowOnlyKeys(body, ["body"], "comment");
       checkText(body.body, "comment", 20000);
       if (!body.body.trim()) refuse("empty comment");
-      return { kind: "create_comment", target, number, needsOwnership: "fork" };
+      return { kind: "create_comment", target, number, needsOwnership: hasAssistMarker(body.body) ? "fork_or_assist" : "fork" };
     }
     refuse(`${method} /issues/N/comments is not allowed`);
   }
-  if ((r = /^\/pulls\/([1-9]\d{0,8})\/(comments|reviews)$/.exec(rest))) {
+  if ((r = /^\/issues\/comments\/([1-9]\d{0,11})$/.exec(rest))) {
+    const commentId = Number(r[1]);
+    if (method === "PATCH") {
+      if (qs) refuse("no query");
+      allowOnlyKeys(body, ["body"], "update comment");
+      checkText(body.body, "comment", 20000);
+      if (!hasAssistMarker(body.body)) refuse("PATCH comment must carry a neo-ai-review or neo-pr-autofix marker");
+      return { kind: "update_comment", target, commentId, needsOwnership: "bot_comment" };
+    }
+    refuse(`${method} /issues/comments/ID is not allowed`);
+  }
+  if ((r = /^\/commits\/([0-9a-f]{40})\/check-runs$/.exec(rest))) {
+    if (method !== "GET") refuse(`${method} check-runs is not allowed`);
+    const q = parseQuery(qs, PAGING);
+    checkPaging(q);
+    return { kind: "list_check_runs", target, sha: r[1] };
+  }
+  if ((r = /^\/pulls\/([1-9]\d{0,8})\/(comments|reviews|commits|files)$/.exec(rest))) {
     if (method !== "GET") refuse(`${method} /pulls/N/${r[2]} is not allowed`);
     const q = parseQuery(qs, PAGING);
     checkPaging(q);
-    return { kind: r[2] === "reviews" ? "list_reviews" : "list_review_comments", target, number: Number(r[1]) };
+    const kindMap = {
+      reviews: "list_reviews",
+      comments: "list_review_comments",
+      commits: "list_pull_commits",
+      files: "list_pull_files",
+    };
+    return { kind: kindMap[r[2]], target, number: Number(r[1]) };
   }
   refuse("path not allowed");
 }
@@ -376,11 +405,29 @@ export async function handle(req, env = process.env) {
   if (!token) return { code: 4, out: { ok: false, no_token: true, reason: "PR token file missing or unreadable" } };
   const method = String(req.method).toUpperCase();
   if (ck.needsOwnership) {
-    if (!botLogin && ck.needsOwnership === "bot") return { code: 3, out: { ok: false, refused: true, reason: "no bot login (no targets configured)" } };
-    const pr = await call(base, token, "GET", `/repos/${ck.target.upstream}/pulls/${ck.number}`);
-    if (pr.status !== 200) return { code: 3, out: { ok: false, refused: true, reason: `ownership check failed (HTTP ${pr.status})` } };
-    if (!isForkPull(pr.data, ck.target)) return { code: 3, out: { ok: false, refused: true, reason: "not a PR from the configured fork (fix/* | ops/* branch)" } };
-    if (ck.needsOwnership === "bot" && !isOwnPull(pr.data, ck.target, botLogin)) return { code: 3, out: { ok: false, refused: true, reason: "not a PR opened by the autofix bot from the configured fork" } };
+    if (!botLogin && (ck.needsOwnership === "bot" || ck.needsOwnership === "bot_comment")) {
+      return { code: 3, out: { ok: false, refused: true, reason: "no bot login (no targets configured)" } };
+    }
+    const prAssistOn = ["1", "true", "yes", "on"].includes(String(env.OPS_PR_ASSIST || "").toLowerCase());
+    if (ck.needsOwnership === "bot_comment") {
+      if (!prAssistOn) return { code: 3, out: { ok: false, refused: true, reason: "PR assist is disabled (OPS_PR_ASSIST)" } };
+      const existing = await call(base, token, "GET", `/repos/${ck.target.upstream}/issues/comments/${ck.commentId}`);
+      if (existing.status !== 200) return { code: 3, out: { ok: false, refused: true, reason: `comment ownership check failed (HTTP ${existing.status})` } };
+      const ownerMatch = String(existing.data?.user?.login || "").toLowerCase() === botLogin.toLowerCase();
+      if (!ownerMatch || !hasAssistMarker(existing.data?.body)) {
+        return { code: 3, out: { ok: false, refused: true, reason: "comment is not an autofix PR assist comment owned by the bot" } };
+      }
+    } else {
+      const pr = await call(base, token, "GET", `/repos/${ck.target.upstream}/pulls/${ck.number}`);
+      if (pr.status !== 200) return { code: 3, out: { ok: false, refused: true, reason: `ownership check failed (HTTP ${pr.status})` } };
+      const allowAssist = ck.needsOwnership === "fork_or_assist" && prAssistOn && pr.data?.state === "open";
+      if (!isForkPull(pr.data, ck.target) && !allowAssist) {
+        return { code: 3, out: { ok: false, refused: true, reason: "not a PR from the configured fork (fix/* | ops/* branch)" } };
+      }
+      if (ck.needsOwnership === "bot" && !isOwnPull(pr.data, ck.target, botLogin)) {
+        return { code: 3, out: { ok: false, refused: true, reason: "not a PR opened by the autofix bot from the configured fork" } };
+      }
+    }
   }
   const r = await call(base, token, method, String(req.path), req.body === undefined || method === "GET" ? undefined : req.body);
   return { code: 0, out: { ok: true, status: r.status, data: r.data } };

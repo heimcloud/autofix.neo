@@ -121,6 +121,12 @@
                       description = "GitHub logins whose reviews drive revisions of this target's PRs. null = autofix.pr.reviewers, then CODEOWNERS, then collaborators, then the repo owner.";
                       rank = 30;
                     };
+                    trustedAuthors = mkOption {
+                      type = types.listOf loginType;
+                      default = [];
+                      description = "GitHub logins whose pull requests on this repo run checks, AI review, and PR autofix automatically.";
+                      rank = 31;
+                    };
                   };
                 });
                 default = [];
@@ -278,9 +284,36 @@
                     };
                     extraPackages = mkOption {
                       type = types.listOf types.package;
-                      # Rust toolchain for repos with a cargo workspace (e.g. a CLI).
-                      default = with pkgs; [cargo rustc clippy rustfmt stdenv.cc pkg-config openssl openssl.dev gnumake];
-                      defaultText = literalExpression "with pkgs; [cargo rustc clippy rustfmt stdenv.cc pkg-config openssl openssl.dev gnumake]";
+                      # Full Neo dev toolchain + bubblewrap sandbox for PR review & autofix.
+                      default = with pkgs; [
+                        cargo
+                        rustc
+                        clippy
+                        rustfmt
+                        stdenv.cc
+                        pkg-config
+                        openssl
+                        openssl.dev
+                        gnumake
+                        alejandra
+                        nodejs_22
+                        just
+                        shellcheck
+                        actionlint
+                        lychee
+                        ripgrep
+                        fd
+                        jq
+                        gnugrep
+                        gnused
+                        gawk
+                        diffutils
+                        findutils
+                        python3
+                        nixos-install-tools
+                        bubblewrap
+                      ];
+                      defaultText = literalExpression "with pkgs; [cargo rustc clippy rustfmt stdenv.cc pkg-config openssl openssl.dev gnumake alejandra nodejs_22 just shellcheck actionlint lychee ripgrep fd jq gnugrep gnused gawk diffutils findutils python3 nixos-install-tools bubblewrap]";
                       internal = true;
                       description = "Extra tools on the worker/Hermes PATH (also installed for the hermes user so Hermes's terminal tool sees them).";
                     };
@@ -439,6 +472,95 @@
                       default = {};
                       description = "Automatic upstream PR + review feedback loop (default off).";
                       rank = 75;
+                    };
+                    prAssist = mkOption {
+                      type = types.submodule {
+                        options = {
+                          enable = mkOption {
+                            type = types.bool;
+                            default = false;
+                            description = "Scan open pull requests on configured targets, run checks + sandboxed Hermes AI review + PR autofix for whitelisted authors, and request human decisions in the PWA inbox.";
+                            rank = 0;
+                          };
+                          trustedAuthors = mkOption {
+                            type = types.listOf loginType;
+                            default = [];
+                            description = "GitHub logins whose pull requests run automatically without waiting for manual inbox approval. Empty = every PR waits for approval.";
+                            rank = 10;
+                          };
+                          pinnedAuthorIds = mkOption {
+                            type = types.attrsOf types.ints.positive;
+                            default = {};
+                            internal = true;
+                            description = "login -> numeric GitHub id pinned up front for trusted authors (others are pinned on first sight).";
+                          };
+                          review = mkOption {
+                            type = types.submodule {
+                              options.enable = mkOption {
+                                type = types.bool;
+                                default = true;
+                                description = "Post or update a sticky AI review comment on trusted pull requests.";
+                                rank = 0;
+                              };
+                            };
+                            default = {};
+                            description = "PR AI review settings.";
+                            rank = 20;
+                          };
+                          autofix = mkOption {
+                            type = types.submodule {
+                              options.enable = mkOption {
+                                type = types.bool;
+                                default = true;
+                                description = "Automatically fix failing checks or commit-rule issues on trusted pull requests inside the sandbox and push (or comment).";
+                                rank = 0;
+                              };
+                            };
+                            default = {};
+                            description = "PR autofix settings.";
+                            rank = 30;
+                          };
+                          sandbox = mkOption {
+                            type = types.bool;
+                            default = true;
+                            internal = true;
+                            description = "Run Hermes inside a bubblewrap namespace sandbox when reviewing or fixing PRs.";
+                          };
+                          maxAttempts = mkOption {
+                            type = types.ints.between 1 5;
+                            default = 2;
+                            internal = true;
+                            description = "Maximum automatic PR autofix attempts per pull request.";
+                          };
+                          pollMinutes = mkOption {
+                            type = types.ints.between 2 30;
+                            default = 3;
+                            internal = true;
+                            description = "Poll interval for scanning open pull requests (minutes).";
+                          };
+                          timeoutSec = mkOption {
+                            type = types.ints.positive;
+                            default = 1200;
+                            internal = true;
+                            description = "Per-Hermes sandbox call timeout in seconds for PR review/autofix.";
+                          };
+                          noReviewLabel = mkOption {
+                            type = types.str;
+                            default = "no-ai-review";
+                            internal = true;
+                            description = "PR label that skips automatic AI review.";
+                          };
+                          noAutofixLabel = mkOption {
+                            type = types.str;
+                            default = "no-autofix";
+                            internal = true;
+                            description = "PR label that skips automatic PR autofix.";
+                          };
+                        };
+                      };
+                      default = {};
+                      description = "Whitelisted pull request AI review, sandboxed autofix, and PWA decision inbox (default off).";
+                      rank = 76;
                     };
                   };
                 };

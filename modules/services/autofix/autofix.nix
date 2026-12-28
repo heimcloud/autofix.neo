@@ -25,6 +25,9 @@
       labOn = fixOn && lab.enable;
       pr = af.pr;
       prOn = fixOn && pr.enable;
+      prAssist = af.prAssist;
+      prAssistOn = enabled && prAssist.enable;
+      prAssistPinsStr = concatStringsSep "," (mapAttrsToList (l: id: "${l}:${toString id}") prAssist.pinnedAuthorIds);
       # Store file, not an Environment= value: systemd strips the JSON quotes.
       targets = import ../../../lib/targets.nix {inherit lib cfg;};
       env = import ../../../lib/env.nix {inherit lib config cfg targets;};
@@ -59,12 +62,16 @@
       triageSkill = ../../../skills/autofix-triage/SKILL.md;
       fixSkill = ../../../skills/autofix-fix/SKILL.md;
       labSkill = ../../../skills/autofix-labtest/SKILL.md;
+      prReviewSkill = ../../../skills/autofix-pr-review/SKILL.md;
+      prFixSkill = ../../../skills/autofix-pr-fix/SKILL.md;
 
       skillStore = pkgs.runCommand "neo-autofix-skills" {} ''
-        mkdir -p $out/autofix-triage $out/autofix-fix $out/autofix-labtest
+        mkdir -p $out/autofix-triage $out/autofix-fix $out/autofix-labtest $out/autofix-pr-review $out/autofix-pr-fix
         cp ${triageSkill} $out/autofix-triage/SKILL.md
         cp ${fixSkill} $out/autofix-fix/SKILL.md
         cp ${labSkill} $out/autofix-labtest/SKILL.md
+        cp ${prReviewSkill} $out/autofix-pr-review/SKILL.md
+        cp ${prFixSkill} $out/autofix-pr-fix/SKILL.md
       '';
 
       exchangeDirs = map (d: "${opsAppdata}/${d}") [
@@ -74,6 +81,7 @@
         "queue/push"
         "queue/lab"
         "queue/pr"
+        "queue/pr-assist"
         "queue/processing"
         "queue/done"
         "queue/failed"
@@ -141,7 +149,39 @@
             then "1"
             else "0"
           }"
-        ];
+        ]
+        ++ optionals prAssistOn ([
+            "OPS_PR_ASSIST=1"
+            "OPS_AUTOFIX_PR_PUSH_BIN=${workerPkg}/bin/neo-autofix-pr-push"
+            "OPS_BWRAP_BIN=${pkgs.bubblewrap}/bin/bwrap"
+            "OPS_PR_ASSIST_STATE_DIR=${hermesState}/workspace/autofix-pr-assist-state"
+            "OPS_PR_ASSIST_SCRATCH=${hermesState}/workspace/autofix-pr-assist"
+            "OPS_PR_ASSIST_TRUSTED_AUTHORS=${concatStringsSep "," prAssist.trustedAuthors}"
+            "OPS_PR_ASSIST_PINNED_IDS=${prAssistPinsStr}"
+            "OPS_PR_ASSIST_REVIEW=${
+              if prAssist.review.enable
+              then "true"
+              else "false"
+            }"
+            "OPS_PR_ASSIST_AUTOFIX=${
+              if prAssist.autofix.enable
+              then "true"
+              else "false"
+            }"
+            "OPS_PR_ASSIST_SANDBOX=${
+              if prAssist.sandbox
+              then "true"
+              else "false"
+            }"
+            "OPS_PR_ASSIST_MAX_ATTEMPTS=${toString prAssist.maxAttempts}"
+            "OPS_PR_ASSIST_TIMEOUT_SEC=${toString prAssist.timeoutSec}"
+            "OPS_PR_ASSIST_NO_REVIEW_LABEL=${prAssist.noReviewLabel}"
+            "OPS_PR_ASSIST_NO_AUTOFIX_LABEL=${prAssist.noAutofixLabel}"
+          ]
+          ++ optionals (!prOn) [
+            "OPS_AUTOFIX_PR_BIN=${workerPkg}/bin/neo-autofix-pr"
+            "OPS_PR_TOKEN_FILE=/run/neo-autofix/github-token"
+          ]);
 
       envKey = e: builtins.unsafeDiscardStringContext (head (splitString "=" e));
       envVal = e: concatStringsSep "=" (tail (splitString "=" e));
@@ -172,7 +212,7 @@
       '';
 
       workerPath =
-        [workerPkg pkgs.nodejs_22 pkgs.git pkgs.gh pkgs.openssh pkgs.sqlite pkgs.bash pkgs.coreutils pkgs.util-linux]
+        [workerPkg config.nix.package pkgs.nodejs_22 pkgs.git pkgs.gh pkgs.openssh pkgs.sqlite pkgs.bash pkgs.coreutils pkgs.util-linux]
         ++ af.extraPackages
         ++ hermesUnitPath
         ++ ["/run/current-system/sw" "/etc/profiles/per-user/hermes"];
@@ -228,7 +268,7 @@
                 /nix/store/*-autofix-skills/*) rm -f "$dest" ;;
               esac
             done
-            for name in autofix-triage autofix-fix autofix-labtest; do
+            for name in autofix-triage autofix-fix autofix-labtest autofix-pr-review autofix-pr-fix; do
               dest="$skills_dir/$name"
               src="${skillStore}/$name"
               if [ -L "$dest" ] || [ -e "$dest" ]; then rm -rf "$dest"; fi
@@ -361,6 +401,53 @@
           timerConfig = {
             OnBootSec = "3min";
             OnUnitActiveSec = "${toString pr.pollMinutes}min";
+            AccuracySec = "20s";
+          };
+        };
+
+        # PR Assist worker (hermes): scans configured upstream repos for open
+        # PRs, enforces the trusted-author whitelist, runs commit checks +
+        # sandboxed Hermes AI review + sandboxed PR autofix, and creates PWA
+        # inbox decisions for untrusted authors or ambiguous fixes.
+        systemd.paths.neo-autofix-pr-assist = mkIf prAssistOn {
+          description = "Watch manual PR assist queue";
+          wantedBy = ["multi-user.target"];
+          pathConfig = {
+            PathChanged = "${queueRoot}/pr-assist";
+            Unit = "neo-autofix-pr-assist.service";
+          };
+        };
+        systemd.services.neo-autofix-pr-assist = mkIf prAssistOn {
+          description = "Autofix PR Assist (whitelisted AI review and sandboxed PR autofix)";
+          wants = optional hasMaterialize "neo-autofix-token.service";
+          after = optional hasMaterialize "neo-autofix-token.service";
+          path = workerPath;
+          restartIfChanged = false;
+          stopIfChanged = false;
+          unitConfig = {
+            ConditionPathExists = [opsAppdata];
+            StartLimitIntervalSec = 120;
+            StartLimitBurst = 20;
+          };
+          serviceConfig = {
+            Type = "oneshot";
+            User = "hermes";
+            Group = "hermes";
+            UMask = "0007";
+            WorkingDirectory = "${hermesState}/workspace";
+            TimeoutStartSec = "${toString (prAssist.timeoutSec * 2 + 600)}";
+            ExecStartPre = ["+${ensureDirs}"];
+            ExecStart = "${workerPkg}/bin/neo-autofix-worker --pr-assist";
+            Environment = workerEnv;
+            EnvironmentFile = mkIf (redactFile != null) [redactFile];
+          };
+        };
+        systemd.timers.neo-autofix-pr-assist = mkIf prAssistOn {
+          description = "Autofix PR Assist poll";
+          wantedBy = ["timers.target"];
+          timerConfig = {
+            OnBootSec = "2min";
+            OnUnitActiveSec = "${toString prAssist.pollMinutes}min";
             AccuracySec = "20s";
           };
         };
