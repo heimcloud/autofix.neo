@@ -527,3 +527,59 @@ export function enqueueAdoptPrJob(incident, prNumber) {
   fs.renameSync(tmp, dest);
   return { path: dest, job };
 }
+
+/**
+ * Enqueue a manual or decision-driven PR assist job (review / autofix / sync)
+ * into <dataDir>/queue/pr-assist/.
+ */
+export function enqueuePrAssistJob({ repo, pr_number, action, head_sha = "", decision_id = null, choice = "", note = "", approved = false }) {
+  const cleanRepo = String(repo || "").trim();
+  const n = Number(pr_number);
+  if (action !== "sync" && (!cleanRepo || !Number.isInteger(n) || n < 1)) {
+    throw new QueueError("bad_pr_job", "repo and pr_number are required");
+  }
+  const job = {
+    job_version: 1,
+    kind: "pr-assist",
+    action: String(action || "review"),
+    repo: cleanRepo,
+    pr_number: Number.isInteger(n) ? n : null,
+    head_sha: String(head_sha || ""),
+    decision_id: decision_id != null ? Number(decision_id) : null,
+    choice: String(choice || ""),
+    note: String(note || "").slice(0, 2000),
+    approved: Boolean(approved),
+    enqueued_at: new Date().toISOString(),
+    enqueued_by: "admin",
+  };
+  const dir = queueDir("pr-assist");
+  ensureDir(dir);
+  const ts = new Date().toISOString().replace(/[:.]/g, "-");
+  const slug = cleanRepo.replace(/[^A-Za-z0-9_-]/g, "_") || "all";
+  const dest = path.join(dir, `pr-${slug}-${n || 0}-${ts}.json`);
+  const tmp = `${dest}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(job, null, 2), { mode: 0o660 });
+  fs.renameSync(tmp, dest);
+  return { path: dest, job };
+}
+
+/**
+ * Mirror runtime trusted authors from SQLite into <dataDir>/state/trusted-authors.json
+ * so the host pr-assist worker reads them without touching SQLite directly.
+ */
+export function syncTrustedAuthorsFile(authors) {
+  const dir = path.join(getDataDir(), "state");
+  ensureDir(dir);
+  const dest = path.join(dir, "trusted-authors.json");
+  const tmp = `${dest}.tmp-${process.pid}`;
+  const payload = {
+    updated_at: new Date().toISOString(),
+    authors: (authors || []).map((a) => ({
+      login: String(a.login || "").toLowerCase(),
+      github_id: a.github_id != null ? Number(a.github_id) : null,
+    })),
+  };
+  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", { mode: 0o660 });
+  fs.renameSync(tmp, dest);
+  return dest;
+}

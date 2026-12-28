@@ -32,7 +32,9 @@ import {
   listFixAttemptsForIncidents,
   createRequestIncident,
   listIncidentEventsOfKinds,
+  countPendingDecisions,
 } from "./db.js";
+import { registerPrDashboardRoutes } from "./pr-dashboard.js";
 import { renderComposer, validateRequest } from "./composer.js";
 import {
   enqueueJob,
@@ -145,6 +147,8 @@ export function createAdminRouter() {
         basePath: base,
         readOnly: ADMIN_READ_ONLY,
         wide: true,
+        activeNav: "incidents",
+        pendingCount: countPendingDecisions(),
         head: `<link rel="stylesheet" href="/css/board.css" />`,
         body: renderBoard({
           cards,
@@ -730,6 +734,14 @@ export function createAdminRouter() {
     wantsJson,
     flash,
     readOnlyBanner,
+  });
+
+  registerPrDashboardRoutes(router, {
+    readOnly: ADMIN_READ_ONLY,
+    flash,
+    readOnlyBanner,
+    refuseMutations,
+    wantsJson,
   });
 
   // Silence unused import warning for getDb if tree-shaken oddly — keep for parity / future

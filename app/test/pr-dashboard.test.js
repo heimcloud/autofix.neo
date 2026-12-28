@@ -1,0 +1,175 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import express from "express";
+
+const testTmp = fs.mkdtempSync(path.join(os.tmpdir(), "neo-pr-dash-db-"));
+process.env.OPS_DATA_DIR = testTmp;
+process.env.OPS_DB_PATH = path.join(testTmp, "ops.sqlite");
+
+const { upsertPullRequest, upsertDecision, listTrustedAuthors, getDecision, removeTrustedAuthor, listPushSubscriptions, deletePushSubscription } = await import("../lib/db.js");
+const { createAdminRouter } = await import("../lib/admin.js");
+
+async function withApp(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "neo-pr-dash-"));
+  const prev = {
+    OPS_DATA_DIR: process.env.OPS_DATA_DIR,
+    OPS_TARGETS: process.env.OPS_TARGETS,
+    OPS_PR_ASSIST_TRUSTED_AUTHORS: process.env.OPS_PR_ASSIST_TRUSTED_AUTHORS,
+  };
+  process.env.OPS_DATA_DIR = dir;
+  process.env.OPS_TARGETS = JSON.stringify([{ upstream: "madebydamo/neo", fork: "heimcloud/neo" }]);
+  process.env.OPS_PR_ASSIST_TRUSTED_AUTHORS = "madebydamo";
+  for (const a of listTrustedAuthors()) removeTrustedAuthor(a.login);
+  for (const s of listPushSubscriptions()) deletePushSubscription(s.id);
+
+  const app = express();
+  const publicDir = new URL("../public", import.meta.url).pathname;
+  app.use(
+    express.static(publicDir, {
+      setHeaders(res, filePath) {
+        if (filePath.endsWith("/sw.js")) res.setHeader("Service-Worker-Allowed", "/");
+        else if (filePath.endsWith("/manifest.webmanifest")) res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
+      },
+    }),
+  );
+  app.use("/admin", createAdminRouter());
+
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    await fn({ baseUrl, dir });
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+    for (const a of listTrustedAuthors()) removeTrustedAuthor(a.login);
+    for (const s of listPushSubscriptions()) deletePushSubscription(s.id);
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("PWA manifest, service worker, inbox, PRs, notifications, and decision flow work end-to-end", async () => {
+  await withApp(async ({ baseUrl, dir }) => {
+    // 1. PWA manifest & service worker headers
+    const mf = await fetch(`${baseUrl}/manifest.webmanifest`);
+    assert.equal(mf.status, 200);
+    assert.match(mf.headers.get("content-type") || "", /manifest\+json/);
+    const manifestJson = await mf.json();
+    assert.equal(manifestJson.start_url, "/admin/inbox");
+    assert.equal(manifestJson.display, "standalone");
+
+    const sw = await fetch(`${baseUrl}/sw.js`);
+    assert.equal(sw.status, 200);
+    assert.equal(sw.headers.get("service-worker-allowed"), "/");
+
+    const icon = await fetch(`${baseUrl}/icons/icon-192.png`);
+    assert.equal(icon.status, 200);
+
+    // 2. Seed an untrusted PR + pending decision
+    upsertPullRequest({
+      repo: "madebydamo/neo",
+      number: 40,
+      title: "fix(vpn): hold gluetun unit",
+      author_login: "Juanuan25",
+      author_id: 123456,
+      state: "open",
+      trusted: false,
+      head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      head_ref: "fix/vpn",
+      base_ref: "dev",
+      maintainer_can_modify: true,
+      html_url: "https://github.com/madebydamo/neo/pull/40",
+      checks_status: "failure",
+      checks: [{ name: "commits", status: "completed", conclusion: "failure" }],
+    });
+    const { decision } = upsertDecision({
+      kind: "pr_untrusted_run",
+      ref_key: "pr-untrusted:madebydamo/neo#40:aaaa",
+      repo: "madebydamo/neo",
+      pr_number: 40,
+      title: "Approve AI review for madebydamo/neo#40?",
+      summary: "Author @Juanuan25 is not whitelisted.",
+      options: [
+        { value: "run_once", label: "Run once", tone: "primary" },
+        { value: "trust_and_run", label: "Trust @Juanuan25 & run", tone: "secondary" },
+        { value: "ignore", label: "Ignore", tone: "secondary" },
+      ],
+      payload: { author_login: "Juanuan25", author_id: 123456, head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+    });
+
+    // 3. Inbox and PRs pages render
+    const inboxRes = await fetch(`${baseUrl}/admin/inbox`);
+    assert.equal(inboxRes.status, 200);
+    const inboxHtml = await inboxRes.text();
+    assert.match(inboxHtml, /Approve AI review for madebydamo\/neo#40/);
+    assert.match(inboxHtml, /manifest\.webmanifest/);
+    assert.match(inboxHtml, /bottom-tabs/);
+
+    const prsRes = await fetch(`${baseUrl}/admin/prs`);
+    assert.equal(prsRes.status, 200);
+    const prsHtml = await prsRes.text();
+    assert.match(prsHtml, /madebydamo\/neo#40/);
+    assert.match(prsHtml, /Juanuan25/);
+    assert.match(prsHtml, /untrusted/);
+
+    // 4. Resolve decision with trust_and_run -> adds to DB, mirrors state/trusted-authors.json, enqueues pr-assist job
+    const resPost = await fetch(`${baseUrl}/admin/decisions/${decision.id}/resolve`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ choice: "trust_and_run", note: "Looks good" }),
+    });
+    assert.equal(resPost.status, 303);
+    assert.equal(getDecision(decision.id).status, "resolved");
+
+    const trusted = listTrustedAuthors();
+    assert.equal(trusted.length, 1);
+    assert.equal(trusted[0].login, "juanuan25");
+    assert.equal(trusted[0].github_id, 123456);
+
+    const mirror = JSON.parse(fs.readFileSync(path.join(dir, "state", "trusted-authors.json"), "utf8"));
+    assert.equal(mirror.authors[0].login, "juanuan25");
+
+    const queued = fs.readdirSync(path.join(dir, "queue", "pr-assist")).filter((f) => f.endsWith(".json"));
+    assert.equal(queued.length, 1);
+    const job = JSON.parse(fs.readFileSync(path.join(dir, "queue", "pr-assist", queued[0]), "utf8"));
+    assert.equal(job.approved, true);
+    assert.equal(job.pr_number, 40);
+    assert.equal(job.note, "Looks good");
+
+    // 5. Push VAPID key & subscribe/unsubscribe API
+    const vapidRes = await fetch(`${baseUrl}/admin/api/push/vapid-key`);
+    assert.equal(vapidRes.status, 200);
+    const vapidJson = await vapidRes.json();
+    assert.equal(vapidJson.ok, true);
+    assert.ok(vapidJson.publicKey.length > 40);
+
+    const subRes = await fetch(`${baseUrl}/admin/api/push/subscribe`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        label: "iPhone",
+        subscription: {
+          endpoint: "https://web.push.apple.com/test-sub-1",
+          keys: { p256dh: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U", auth: "tBHItJI5svbpez7KI4CCXg" },
+        },
+      }),
+    });
+    assert.equal(subRes.status, 200);
+
+    const notifRes = await fetch(`${baseUrl}/admin/notifications`);
+    assert.equal(notifRes.status, 200);
+    const notifHtml = await notifRes.text();
+    assert.match(notifHtml, /iPhone/);
+    assert.match(notifHtml, /@madebydamo/);
+    assert.match(notifHtml, /@juanuan25/);
+  });
+});

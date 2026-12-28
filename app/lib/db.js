@@ -10,8 +10,8 @@ import path from "node:path";
 
 const DB_PATH = process.env.OPS_DB_PATH || "/data/ops.sqlite";
 
-/** Schema user_version after autofix statuses + fix_attempts. */
-export const SCHEMA_VERSION = 2;
+/** Schema user_version after autofix statuses + fix_attempts + PR assist / decisions / push. */
+export const SCHEMA_VERSION = 3;
 
 const STATUSES = [
   "open",
@@ -69,6 +69,7 @@ function migrate(database) {
   if (version >= SCHEMA_VERSION) {
     ensureFixAttempts(database);
     ensureRequestColumns(database);
+    ensurePrAssistTables(database);
     return;
   }
 
@@ -144,6 +145,7 @@ function migrate(database) {
 
     ensureFixAttempts(database);
     ensureRequestColumns(database);
+    ensurePrAssistTables(database);
     database.pragma(`user_version = ${SCHEMA_VERSION}`);
   });
   tx();
@@ -609,4 +611,297 @@ export function incidentIdsChangedSince(w, limit = 200) {
     )
     .all(Number(w.ev) || 0, Number(w.fa) || 0, String(w.up || ""), limit + 1);
   return rows.map((r) => Number(r.id));
+}
+
+function ensurePrAssistTables(database) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS pull_requests (
+      repo TEXT NOT NULL,
+      number INTEGER NOT NULL,
+      title TEXT NOT NULL DEFAULT '',
+      body TEXT,
+      author_login TEXT NOT NULL DEFAULT '',
+      author_id INTEGER,
+      state TEXT NOT NULL DEFAULT 'open',
+      draft INTEGER NOT NULL DEFAULT 0,
+      trusted INTEGER NOT NULL DEFAULT 0,
+      head_sha TEXT NOT NULL DEFAULT '',
+      head_ref TEXT NOT NULL DEFAULT '',
+      head_repo TEXT,
+      head_clone_url TEXT,
+      base_ref TEXT NOT NULL DEFAULT '',
+      maintainer_can_modify INTEGER NOT NULL DEFAULT 0,
+      html_url TEXT,
+      labels_json TEXT NOT NULL DEFAULT '[]',
+      checks_status TEXT NOT NULL DEFAULT 'pending',
+      checks_json TEXT NOT NULL DEFAULT '[]',
+      review_status TEXT NOT NULL DEFAULT 'none',
+      review_sha TEXT,
+      review_summary TEXT,
+      review_comment_id INTEGER,
+      autofix_status TEXT NOT NULL DEFAULT 'none',
+      autofix_attempts INTEGER NOT NULL DEFAULT 0,
+      last_autofix_sha TEXT,
+      autofix_summary TEXT,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      synced_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (repo, number)
+    );
+
+    CREATE TABLE IF NOT EXISTS decisions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL,
+      ref_key TEXT NOT NULL UNIQUE,
+      repo TEXT,
+      pr_number INTEGER,
+      incident_id INTEGER,
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL DEFAULT '',
+      options_json TEXT NOT NULL DEFAULT '[]',
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'resolved', 'dismissed')),
+      choice TEXT,
+      note TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      resolved_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      endpoint TEXT NOT NULL UNIQUE,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      user_agent TEXT,
+      label TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      last_sent_at TEXT,
+      last_error TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS trusted_authors (
+      login TEXT PRIMARY KEY,
+      github_id INTEGER,
+      added_by TEXT NOT NULL DEFAULT 'admin',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_prs_state ON pull_requests(state, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_decisions_status ON decisions(status, created_at DESC);
+  `);
+}
+
+export function upsertPullRequest(pr) {
+  const database = getDb();
+  const repo = String(pr.repo || "");
+  const number = Number(pr.number);
+  if (!repo || !number) throw new Error("repo and number required");
+  const existing = database.prepare(`SELECT * FROM pull_requests WHERE repo = ? AND number = ?`).get(repo, number);
+  const now = new Date().toISOString();
+  database
+    .prepare(
+      `INSERT INTO pull_requests (
+        repo, number, title, body, author_login, author_id, state, draft, trusted,
+        head_sha, head_ref, head_repo, head_clone_url, base_ref, maintainer_can_modify,
+        html_url, labels_json, checks_status, checks_json,
+        review_status, review_sha, review_summary, review_comment_id,
+        autofix_status, autofix_attempts, last_autofix_sha, autofix_summary,
+        updated_at, synced_at
+      ) VALUES (
+        @repo, @number, @title, @body, @author_login, @author_id, @state, @draft, @trusted,
+        @head_sha, @head_ref, @head_repo, @head_clone_url, @base_ref, @maintainer_can_modify,
+        @html_url, @labels_json, @checks_status, @checks_json,
+        @review_status, @review_sha, @review_summary, @review_comment_id,
+        @autofix_status, @autofix_attempts, @last_autofix_sha, @autofix_summary,
+        @updated_at, @synced_at
+      )
+      ON CONFLICT(repo, number) DO UPDATE SET
+        title = excluded.title,
+        body = excluded.body,
+        author_login = excluded.author_login,
+        author_id = COALESCE(excluded.author_id, pull_requests.author_id),
+        state = excluded.state,
+        draft = excluded.draft,
+        trusted = excluded.trusted,
+        head_sha = excluded.head_sha,
+        head_ref = excluded.head_ref,
+        head_repo = excluded.head_repo,
+        head_clone_url = excluded.head_clone_url,
+        base_ref = excluded.base_ref,
+        maintainer_can_modify = excluded.maintainer_can_modify,
+        html_url = excluded.html_url,
+        labels_json = excluded.labels_json,
+        checks_status = excluded.checks_status,
+        checks_json = excluded.checks_json,
+        review_status = COALESCE(NULLIF(excluded.review_status, ''), pull_requests.review_status),
+        review_sha = COALESCE(excluded.review_sha, pull_requests.review_sha),
+        review_summary = COALESCE(excluded.review_summary, pull_requests.review_summary),
+        review_comment_id = COALESCE(excluded.review_comment_id, pull_requests.review_comment_id),
+        autofix_status = COALESCE(NULLIF(excluded.autofix_status, ''), pull_requests.autofix_status),
+        autofix_attempts = CASE WHEN excluded.autofix_attempts > pull_requests.autofix_attempts THEN excluded.autofix_attempts ELSE pull_requests.autofix_attempts END,
+        last_autofix_sha = COALESCE(excluded.last_autofix_sha, pull_requests.last_autofix_sha),
+        autofix_summary = COALESCE(excluded.autofix_summary, pull_requests.autofix_summary),
+        updated_at = excluded.updated_at,
+        synced_at = excluded.synced_at`,
+    )
+    .run({
+      repo,
+      number,
+      title: String(pr.title ?? existing?.title ?? ""),
+      body: pr.body !== undefined ? pr.body : existing?.body ?? null,
+      author_login: String(pr.author_login ?? existing?.author_login ?? ""),
+      author_id: pr.author_id != null ? Number(pr.author_id) : existing?.author_id ?? null,
+      state: String(pr.state ?? existing?.state ?? "open"),
+      draft: pr.draft != null ? (pr.draft ? 1 : 0) : existing?.draft ?? 0,
+      trusted: pr.trusted != null ? (pr.trusted ? 1 : 0) : existing?.trusted ?? 0,
+      head_sha: String(pr.head_sha ?? existing?.head_sha ?? ""),
+      head_ref: String(pr.head_ref ?? existing?.head_ref ?? ""),
+      head_repo: pr.head_repo ?? existing?.head_repo ?? null,
+      head_clone_url: pr.head_clone_url ?? existing?.head_clone_url ?? null,
+      base_ref: String(pr.base_ref ?? existing?.base_ref ?? ""),
+      maintainer_can_modify: pr.maintainer_can_modify != null ? (pr.maintainer_can_modify ? 1 : 0) : existing?.maintainer_can_modify ?? 0,
+      html_url: pr.html_url ?? existing?.html_url ?? null,
+      labels_json: pr.labels ? JSON.stringify(pr.labels) : existing?.labels_json ?? "[]",
+      checks_status: String(pr.checks_status ?? existing?.checks_status ?? "pending"),
+      checks_json: pr.checks ? JSON.stringify(pr.checks) : existing?.checks_json ?? "[]",
+      review_status: pr.review_status ?? existing?.review_status ?? "none",
+      review_sha: pr.review_sha ?? existing?.review_sha ?? null,
+      review_summary: pr.review_summary ?? existing?.review_summary ?? null,
+      review_comment_id: pr.review_comment_id ?? existing?.review_comment_id ?? null,
+      autofix_status: pr.autofix_status ?? existing?.autofix_status ?? "none",
+      autofix_attempts: pr.autofix_attempts != null ? Number(pr.autofix_attempts) : existing?.autofix_attempts ?? 0,
+      last_autofix_sha: pr.last_autofix_sha ?? existing?.last_autofix_sha ?? null,
+      autofix_summary: pr.autofix_summary ?? existing?.autofix_summary ?? null,
+      updated_at: pr.updated_at || now,
+      synced_at: now,
+    });
+  return getPullRequest(repo, number);
+}
+
+export function getPullRequest(repo, number) {
+  return getDb().prepare(`SELECT * FROM pull_requests WHERE repo = ? AND number = ?`).get(repo, Number(number)) || null;
+}
+
+export function listPullRequests({ state = "open", limit = 100 } = {}) {
+  const database = getDb();
+  if (state === "all") {
+    return database.prepare(`SELECT * FROM pull_requests ORDER BY state = 'open' DESC, updated_at DESC LIMIT ?`).all(limit);
+  }
+  return database.prepare(`SELECT * FROM pull_requests WHERE state = ? ORDER BY updated_at DESC LIMIT ?`).all(state, limit);
+}
+
+export function markMissingOpenPrsClosed(repo, openNumbers) {
+  const database = getDb();
+  const keep = new Set((openNumbers || []).map(Number));
+  const current = database.prepare(`SELECT number FROM pull_requests WHERE repo = ? AND state = 'open'`).all(repo);
+  const now = new Date().toISOString();
+  for (const row of current) {
+    if (!keep.has(Number(row.number))) {
+      database.prepare(`UPDATE pull_requests SET state = 'closed', synced_at = ? WHERE repo = ? AND number = ?`).run(now, repo, row.number);
+    }
+  }
+}
+
+export function upsertDecision({ kind, ref_key, repo = null, pr_number = null, incident_id = null, title, summary = "", options = [], payload = {} }) {
+  const database = getDb();
+  const existing = database.prepare(`SELECT * FROM decisions WHERE ref_key = ?`).get(ref_key);
+  if (existing) {
+    if (existing.status === "pending") {
+      database
+        .prepare(`UPDATE decisions SET title = ?, summary = ?, options_json = ?, payload_json = ? WHERE id = ?`)
+        .run(title, summary, JSON.stringify(options), JSON.stringify(payload), existing.id);
+    }
+    return { decision: getDecision(existing.id), created: false };
+  }
+  const info = database
+    .prepare(
+      `INSERT INTO decisions (kind, ref_key, repo, pr_number, incident_id, title, summary, options_json, payload_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(kind, ref_key, repo, pr_number, incident_id, title, summary, JSON.stringify(options), JSON.stringify(payload));
+  return { decision: getDecision(info.lastInsertRowid), created: true };
+}
+
+export function getDecision(id) {
+  return getDb().prepare(`SELECT * FROM decisions WHERE id = ?`).get(Number(id)) || null;
+}
+
+export function listDecisions({ status = "pending", limit = 100 } = {}) {
+  const database = getDb();
+  if (status === "all") {
+    return database.prepare(`SELECT * FROM decisions ORDER BY status = 'pending' DESC, created_at DESC LIMIT ?`).all(limit);
+  }
+  return database.prepare(`SELECT * FROM decisions WHERE status = ? ORDER BY created_at DESC LIMIT ?`).all(status, limit);
+}
+
+export function countPendingDecisions() {
+  const r = getDb().prepare(`SELECT COUNT(*) AS n FROM decisions WHERE status = 'pending'`).get();
+  return Number(r?.n || 0);
+}
+
+export function resolveDecision(id, { choice, note = "", status = "resolved" }) {
+  const database = getDb();
+  const now = new Date().toISOString();
+  database
+    .prepare(`UPDATE decisions SET status = ?, choice = ?, note = ?, resolved_at = ? WHERE id = ?`)
+    .run(status, String(choice || ""), String(note || ""), now, Number(id));
+  return getDecision(id);
+}
+
+export function upsertPushSubscription({ endpoint, p256dh, auth, user_agent = "", label = "" }) {
+  const database = getDb();
+  database
+    .prepare(
+      `INSERT INTO push_subscriptions (endpoint, p256dh, auth, user_agent, label)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(endpoint) DO UPDATE SET
+         p256dh = excluded.p256dh,
+         auth = excluded.auth,
+         user_agent = excluded.user_agent,
+         label = CASE WHEN excluded.label != '' THEN excluded.label ELSE push_subscriptions.label END,
+         last_error = NULL`,
+    )
+    .run(endpoint, p256dh, auth, String(user_agent || "").slice(0, 200), String(label || "").slice(0, 80));
+  return database.prepare(`SELECT * FROM push_subscriptions WHERE endpoint = ?`).get(endpoint);
+}
+
+export function listPushSubscriptions() {
+  return getDb().prepare(`SELECT * FROM push_subscriptions ORDER BY id DESC`).all();
+}
+
+export function deletePushSubscription(id) {
+  getDb().prepare(`DELETE FROM push_subscriptions WHERE id = ?`).run(Number(id));
+}
+
+export function deletePushSubscriptionByEndpoint(endpoint) {
+  getDb().prepare(`DELETE FROM push_subscriptions WHERE endpoint = ?`).run(String(endpoint || ""));
+}
+
+export function markPushSubscriptionResult(id, error) {
+  const now = new Date().toISOString();
+  getDb()
+    .prepare(`UPDATE push_subscriptions SET last_sent_at = ?, last_error = ? WHERE id = ?`)
+    .run(now, error ? String(error).slice(0, 200) : null, Number(id));
+}
+
+export function listTrustedAuthors() {
+  return getDb().prepare(`SELECT * FROM trusted_authors ORDER BY login ASC`).all();
+}
+
+export function addTrustedAuthor(login, { github_id = null, added_by = "admin" } = {}) {
+  const clean = String(login || "").trim().toLowerCase();
+  if (!clean) throw new Error("login required");
+  getDb()
+    .prepare(
+      `INSERT INTO trusted_authors (login, github_id, added_by)
+       VALUES (?, ?, ?)
+       ON CONFLICT(login) DO UPDATE SET github_id = COALESCE(excluded.github_id, trusted_authors.github_id)`,
+    )
+    .run(clean, github_id != null ? Number(github_id) : null, added_by);
+  return getDb().prepare(`SELECT * FROM trusted_authors WHERE login = ?`).get(clean);
+}
+
+export function removeTrustedAuthor(login) {
+  const clean = String(login || "").trim().toLowerCase();
+  getDb().prepare(`DELETE FROM trusted_authors WHERE login = ?`).run(clean);
 }

@@ -11,10 +11,14 @@ import {
   nextFixAttemptNumber,
   updateLatestFixAttempt,
   getLatestIncidentEvent,
+  upsertPullRequest,
+  markMissingOpenPrsClosed,
+  upsertDecision,
 } from "./db.js";
 import { resultsDir } from "./queue.js";
 import { isRepoAllowed } from "./github.js";
 import { labApprovalSource, stickyApproval, approveProtectedLab } from "./lab-approval.js";
+import { notifyAll } from "./web-push.js";
 
 let lastDirWarning = "";
 
@@ -149,14 +153,111 @@ export function startResultsIngestLoop({ intervalMs = 15_000, watch = true } = {
   };
 }
 
+function fireNotify(notification) {
+  Promise.resolve()
+    .then(() => notifyAll(notification))
+    .catch((err) => console.error("[push] notify error:", err?.message || err));
+}
+
+function applyPrSyncResult(result) {
+  const repo = String(result.repo || "");
+  if (!repo) throw new Error("pr_sync_repo_required");
+  const prs = Array.isArray(result.pull_requests) ? result.pull_requests : [];
+  const openNums = [];
+  for (const pr of prs) {
+    upsertPullRequest({ ...pr, repo });
+    if ((pr.state || "open") === "open") openNums.push(Number(pr.number));
+  }
+  if (result.full_sync) {
+    markMissingOpenPrsClosed(repo, openNums);
+  }
+  const decisions = Array.isArray(result.decisions) ? result.decisions : [];
+  for (const d of decisions) {
+    const { decision, created } = upsertDecision({
+      kind: d.kind || "pr_untrusted_run",
+      ref_key: d.ref_key,
+      repo: d.repo || repo,
+      pr_number: d.pr_number != null ? Number(d.pr_number) : null,
+      title: d.title || "PR decision needed",
+      summary: d.summary || "",
+      options: Array.isArray(d.options) ? d.options : [],
+      payload: d.payload && typeof d.payload === "object" ? d.payload : {},
+    });
+    if (created && decision) {
+      fireNotify({
+        title: decision.title,
+        body: decision.summary || `${repo}#${d.pr_number || ""}`,
+        url: "/admin/inbox",
+        tag: `decision-${decision.id}`,
+      });
+    }
+  }
+}
+
+function applyPrAssistResult(result) {
+  const repo = String(result.repo || "");
+  const number = Number(result.pr_number);
+  if (!repo || !number) throw new Error("pr_assist_repo_and_number_required");
+  const patch = { repo, number };
+  if (result.title != null) patch.title = result.title;
+  if (result.head_sha != null) patch.head_sha = result.head_sha;
+  if (result.review_status != null) patch.review_status = result.review_status;
+  if (result.review_sha != null) patch.review_sha = result.review_sha;
+  if (result.review_summary != null) patch.review_summary = result.review_summary;
+  if (result.review_comment_id != null) patch.review_comment_id = result.review_comment_id;
+  if (result.autofix_status != null) patch.autofix_status = result.autofix_status;
+  if (result.autofix_attempts != null) patch.autofix_attempts = result.autofix_attempts;
+  if (result.last_autofix_sha != null) patch.last_autofix_sha = result.last_autofix_sha;
+  if (result.autofix_summary != null) patch.autofix_summary = result.autofix_summary;
+  upsertPullRequest(patch);
+
+  if (result.decision && result.decision.ref_key) {
+    const d = result.decision;
+    const { decision, created } = upsertDecision({
+      kind: d.kind || "pr_decision",
+      ref_key: d.ref_key,
+      repo,
+      pr_number: number,
+      title: d.title || `Decision needed on ${repo}#${number}`,
+      summary: d.summary || "",
+      options: Array.isArray(d.options) ? d.options : [],
+      payload: d.payload && typeof d.payload === "object" ? d.payload : {},
+    });
+    if (created && decision) {
+      fireNotify({
+        title: decision.title,
+        body: decision.summary,
+        url: "/admin/inbox",
+        tag: `decision-${decision.id}`,
+      });
+    }
+  } else if (result.notify && result.notify.title) {
+    fireNotify({
+      title: result.notify.title,
+      body: result.notify.body || "",
+      url: result.notify.url || "/admin/prs",
+      tag: result.notify.tag || `pr-${repo}-${number}`,
+    });
+  }
+}
+
 export function applyResult(result0) {
   let result = result0;
+  const kind = result.kind || "unknown";
+  if (kind === "pr_sync") {
+    applyPrSyncResult(result);
+    return;
+  }
+  if (kind === "pr_assist") {
+    applyPrAssistResult(result);
+    return;
+  }
+
   const id = Number(result.incident_id);
   if (!id) throw new Error("incident_id_required");
   const incident = getIncident(id);
   if (!incident) throw new Error(`incident_not_found:${id}`);
 
-  const kind = result.kind || "unknown";
   if (kind === "pr") {
     applyPrResult(incident, result);
     return;
@@ -225,14 +326,33 @@ export function applyResult(result0) {
   // Protected again on a lab retry of an approved fix: the admin approval
   // sticks (same branch / revise round), so queue a freshly signed lab job.
   if (result.status === "lab_approval_needed" && patch.status === "needs_human") {
+    let reused = false;
     try {
       const cur = getIncident(id);
       const src = labApprovalSource(cur, getLatestIncidentEvent(id, "fix_result"));
       const reuse = stickyApproval(cur, src);
-      if (reuse) approveProtectedLab(cur, src, { reuse });
+      if (reuse) {
+        approveProtectedLab(cur, src, { reuse });
+        reused = true;
+      }
     } catch (err) {
       console.error("[results] sticky lab approval", err.code || "", err.message);
     }
+    if (!reused) {
+      fireNotify({
+        title: `Lab approval needed · Incident #${id}`,
+        body: String(result.summary || "Protected-path fix waits for your approval.").slice(0, 180),
+        url: `/admin/#incident-${id}`,
+        tag: `incident-approval-${id}`,
+      });
+    }
+  } else if (patch.status === "needs_human" && incident.status !== "needs_human") {
+    fireNotify({
+      title: `Incident #${id} needs your attention`,
+      body: String(result.summary || result.status || "Autofix needs human input.").slice(0, 180),
+      url: `/admin/#incident-${id}`,
+      tag: `incident-human-${id}`,
+    });
   }
 }
 

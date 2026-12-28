@@ -75,6 +75,7 @@ export function normalizeTarget(t) {
     protectedPaths,
     basePaths: pathList(t.basePaths),
     reviewers: Array.isArray(t.reviewers) ? strList(t.reviewers, LOGIN_RE, 15) : null,
+    trustedAuthors: Array.isArray(t.trustedAuthors) ? strList(t.trustedAuthors, LOGIN_RE, 50) : [],
   };
 }
 

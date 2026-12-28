@@ -40,7 +40,19 @@ const globalForm = express.urlencoded({ extended: true, limit: "100kb" });
 const globalJson = express.json({ limit: "2mb" });
 app.use((req, res, next) => (underAdmin(req) || req.path === "/report" ? next() : globalForm(req, res, next)));
 app.use((req, res, next) => (underAdmin(req) || req.path === "/report" ? next() : globalJson(req, res, next)));
-app.use(express.static(new URL("./public", import.meta.url).pathname));
+const publicDir = new URL("./public", import.meta.url).pathname;
+app.use(
+  express.static(publicDir, {
+    setHeaders(res, filePath) {
+      if (filePath.endsWith("/sw.js")) {
+        res.setHeader("Service-Worker-Allowed", "/");
+        res.setHeader("Cache-Control", "no-cache");
+      } else if (filePath.endsWith("/manifest.webmanifest")) {
+        res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
+      }
+    },
+  }),
+);
 
 function requireIngestSecret(req, res, next) {
   if (!OPS_INGEST_SECRET) {
