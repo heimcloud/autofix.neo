@@ -18,7 +18,7 @@ You are maintaining a repository (such as a NixOS flake, nixpkgs package, applic
    - Run the repository's formatter, linter, build, and tests (`alejandra`, `nix flake check`, `nix-build`, `cargo test`, `npm test`, `just check`, etc.) and verify everything passes.
    - Create one or more clean commits following the repository's commit message style.
 5. NEVER run `git push` (the host pushes verified commits outside the sandbox and opens the pull request).
-6. NEVER include hostnames, private IPs, or secrets.
+6. NEVER include personal data of any kind: no human names, hostnames, company/customer names, emails, phone numbers, private IPs, private domains, home paths, or secrets.
 7. If an upstream update contains a major breaking change that requires a human product/architecture choice, leave the working tree clean and return `outcome: "needs_decision"` with concrete options.
 
 ## Output format

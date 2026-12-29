@@ -1,14 +1,18 @@
 /**
- * Redact operator/customer-identifying details from text destined for GitHub.
- * Public surfaces may only use the incident number + report_hash plus
- * non-identifying metadata. Never emit customer slugs, host names, IPs,
- * emails, home paths, or plugin URLs that embed a slug.
+ * Redact operator/customer-identifying details and personal data from text
+ * destined for GitHub. Public surfaces may only use the incident number +
+ * report_hash plus non-identifying technical metadata. Never emit customer
+ * slugs, personal names, host names, IPs, emails, phone numbers, home paths,
+ * SSH user@host strings, internal board metadata, or plugin URLs that embed
+ * a slug.
  *
  * Host-specific terms come from the environment (rendered by the Nix module):
  *  - OPS_REDACT_EXTRA_SLUGS  comma list of terms (rotated slugs, lab host
  *                            names, …), redacted case-insensitively anywhere
  *  - OPS_REDACT_HOSTNAMES    comma list of host names (whole words); the
  *                            module adds the host's own networking.hostName
+ *  - OPS_REDACT_NAMES        comma/newline list of personal, customer, or
+ *                            company names redacted case-insensitively
  *  - OPS_REDACT_PATTERNS     whitespace-separated whole-token regexes, e.g.
  *                            the shape of customer ids: [A-Z0-9]{10}
  *  - OPS_PUBLIC_OWNERS       comma list of GitHub owners whose owner/repo
@@ -34,6 +38,42 @@ const IPV6 =
 const EMAIL = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 
 const HOME_PATH = /\/home\/[A-Za-z0-9._-]+/g;
+const MAC_HOME_PATH = /\/Users\/[A-Za-z0-9._-]+/g;
+const WIN_HOME_PATH = /\b[A-Za-z]:\\Users\\[A-Za-z0-9._-]+/g;
+
+/**
+ * SSH / system user@hostname with a bare (single-label) private host.
+ * Multi-label FQDNs are already handled by EMAIL/FQDN.
+ */
+const SSH_USER_HOST =
+  /\b(homeserver|admin|root|ubuntu|debian|nixos|deploy)@([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)\b(?![.A-Za-z0-9_-])/gi;
+const SAFE_SSH_HOSTS = new Set(["localhost", "example", "local"]);
+
+/** NixOS generation string carrying a host name: nixos-system-<host>-26.05... */
+const NIXOS_SYSTEM_HOST = /\bnixos-system-([A-Za-z0-9][A-Za-z0-9-]{0,62})-(\d{2}\.\d{2}\b)/g;
+
+/**
+ * International phone numbers (+CC with 2-5 separated digit groups, 8-15 digits
+ * total). Anchored off line-start so unified-diff `+` lines never false-positive.
+ */
+const PHONE_INTL =
+  /(?<!^)(?<![A-Za-z0-9+])\+[1-9]\d{0,2}(?:[\s.-](?:\(\d{1,4}\)|\d{1,4})){2,5}(?![A-Za-z0-9])/gm;
+
+/** Technical/system words never treated as a person name in "Created ... by X". */
+const NON_PERSON_ACTORS = new Set([
+  "autofix", "github", "hermes", "neo", "nixos", "nix", "docker", "systemd",
+  "netbird", "tailscale", "grafana", "prometheus", "loki", "swag", "tinyauth",
+  "admin", "operator", "maintainer", "user", "bot", "system", "ci", "actions",
+  "nobody", "none", "unknown", "unassigned", "default", "root", "server",
+]);
+
+/** Internal Kanban / tracker metadata lines (e.g. copied board cards). */
+const BOARD_META_LINE = /^[ \t]*[-*][ \t]*Board:[ \t]*[^\n]+$/gim;
+const REDACTED_LINK_LINE = /^[ \t]*[-*][ \t]*Link:[ \t]*\[redacted-url\][ \t]*$/gim;
+const PERSON_FIELD_LINE =
+  /^([ \t]*[-*][ \t]*(?:Owner|Assignee|Reporter|Author|Customer|Client|Contact|Company|Organization):[ \t]*)(.+)$/gim;
+const CREATED_BY_PERSON =
+  /\b(Created|Reported|Submitted|Opened|Requested|Assigned)([ \t]*:[ \t]*[^\n]{0,60}?[ \t]+by|[ \t]+by|[ \t]+to)[ \t]+([A-Z][\p{L}'-]{1,30}(?:[ \t]+[A-Z][\p{L}'-]{1,30}){0,2})(?=[ \t.,;!?)\]\r\n]|$)/gu;
 
 const URL_LIKE =
   /\b(?:github:[^\s`'"]+|git\+https:\/\/[^\s`'"]+|git\+ssh:\/\/[^\s`'"]+|https?:\/\/[^\s`'"]+)/gi;
@@ -60,6 +100,48 @@ const AMBIGUOUS_CODE_EXTS = new Set(["md", "sh", "rs", "py", "pl", "cc"]);
 
 const splitList = (v, re) =>
   [...new Set(String(v || "").split(",").map((x) => x.trim()).filter((x) => x && re.test(x)))];
+
+const splitNames = (v) =>
+  [
+    ...new Set(
+      String(v || "")
+        .split(/[,\n]/)
+        .map((x) => x.trim())
+        .filter((x) => x.length >= 2 && x.length <= 120),
+    ),
+  ].sort((a, b) => b.length - a.length);
+
+function nameBoundaryRe(name) {
+  return new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(name)}(?![A-Za-z0-9_])`, "gi");
+}
+
+function isPhoneMatch(match) {
+  const digits = match.replace(/\D/g, "");
+  return digits.length >= 8 && digits.length <= 15;
+}
+
+/**
+ * Strip structured internal board/tracker metadata and "Created ... by <Name>"
+ * personal attributions while keeping technical content intact.
+ */
+export function stripPersonalMetadata(text) {
+  let out = text == null ? "" : String(text);
+  out = out.replace(BOARD_META_LINE, "");
+  out = out.replace(REDACTED_LINK_LINE, "");
+  out = out.replace(PERSON_FIELD_LINE, (full, prefix, rawVal) => {
+    const val = String(rawVal || "").trim();
+    if (!val || /^\[redacted-[a-z-]+\]$/i.test(val)) return full;
+    if (/^(?:nobody|none|unassigned|n\/a|-)$/i.test(val)) return "";
+    return `${prefix}[redacted-name]`;
+  });
+  out = out.replace(CREATED_BY_PERSON, (full, verb, mid, name) => {
+    const words = String(name).trim().split(/\s+/);
+    if (words.every((w) => NON_PERSON_ACTORS.has(w.toLowerCase()))) return full;
+    return `${verb}${mid} [redacted-name]`;
+  });
+  out = out.replace(/\n{3,}/g, "\n\n");
+  return out;
+}
 
 /**
  * Compile OPS_REDACT_PATTERNS: whole-token, case-sensitive. Patterns that do
@@ -88,13 +170,21 @@ let cached = { key: null, cfg: null };
 
 /** Host-specific redaction settings from the environment (cached per value). */
 export function redactConfig(env = process.env) {
-  const key = [env.OPS_REDACT_HOSTNAMES, env.OPS_REDACT_PATTERNS, env.OPS_PUBLIC_OWNERS].map((v) => v || "").join("\u0000");
+  const key = [
+    env.OPS_REDACT_HOSTNAMES,
+    env.OPS_REDACT_NAMES,
+    env.OPS_REDACT_PATTERNS,
+    env.OPS_PUBLIC_OWNERS,
+  ]
+    .map((v) => v || "")
+    .join("\u0000");
   if (cached.key === key) return cached.cfg;
   const owners = splitList(env.OPS_PUBLIC_OWNERS, OWNER_RE);
   const ownersAlt = owners.map(escapeRegExp).join("|");
   const flakeAlt = [...BASE_FLAKE_OWNERS, ...owners].map(escapeRegExp).join("|");
   const cfg = {
     hostnames: splitList(env.OPS_REDACT_HOSTNAMES, HOST_RE),
+    names: splitNames(env.OPS_REDACT_NAMES),
     patterns: compilePatterns(env.OPS_REDACT_PATTERNS),
     publicOwners: owners,
     /** owner/repo of the public GitHub accounts the autofix loop works with. */
@@ -143,12 +233,23 @@ export function redactIdentifyingDetails(text, opts = {}) {
   out = out.replace(IPV4, "[redacted-ip]");
   out = out.replace(IPV6, "[redacted-ip]");
   out = out.replace(HOME_PATH, "/home/[redacted-user]");
+  out = out.replace(MAC_HOME_PATH, "/Users/[redacted-user]");
+  out = out.replace(WIN_HOME_PATH, (m) => `${m.slice(0, 2)}\\Users\\[redacted-user]`);
+  out = out.replace(PHONE_INTL, (m) => (isPhoneMatch(m) ? "[redacted-phone]" : m));
+  out = out.replace(SSH_USER_HOST, (m, user, host) =>
+    SAFE_SSH_HOSTS.has(host.toLowerCase()) ? m : `${user}@[redacted-host]`,
+  );
+  out = out.replace(NIXOS_SYSTEM_HOST, "nixos-system-[redacted-host]-$2");
 
   for (const host of cfg.hostnames) {
     out = out.replace(
       new RegExp(`\\b${escapeRegExp(host)}\\b`, "gi"),
       "[redacted-host]",
     );
+  }
+
+  for (const name of cfg.names) {
+    out = out.replace(nameBoundaryRe(name), "[redacted-name]");
   }
 
   out = out.replace(URL_LIKE, (match) => {
@@ -203,6 +304,7 @@ export function redactIdentifyingDetails(text, opts = {}) {
     return "[redacted-host]";
   });
   out = out.replace(/\uE002(\d+)\uE002/g, (_, i) => keptRepos[Number(i)] ?? "");
+  out = stripPersonalMetadata(out);
 
   return out;
 }
@@ -307,9 +409,25 @@ export function findIdentifierHits(text, opts = {}) {
   }
   if (ipv4GateMatches(raw).length) hits.push("ipv4");
   if (/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(raw)) hits.push("email");
-  if (/\/home\/[A-Za-z0-9._-]+/.test(raw)) hits.push("home_path");
+  if (/\/(?:home|Users)\/[A-Za-z0-9._-]+|\b[A-Za-z]:\\Users\\[A-Za-z0-9._-]+/.test(raw)) hits.push("home_path");
+  PHONE_INTL.lastIndex = 0;
+  for (const m of raw.matchAll(PHONE_INTL)) {
+    if (isPhoneMatch(m[0])) {
+      hits.push("phone");
+      break;
+    }
+  }
+  SSH_USER_HOST.lastIndex = 0;
+  for (const m of raw.matchAll(SSH_USER_HOST)) {
+    if (!SAFE_SSH_HOSTS.has(m[2].toLowerCase())) {
+      hits.push(`ssh_host:${m[2].slice(0, 2)}…`);
+    }
+  }
   for (const host of cfg.hostnames) {
     if (new RegExp(`\\b${escapeRegExp(host)}\\b`, "i").test(raw)) hits.push(`lab_host:${host.slice(0, 2)}…`);
+  }
+  for (const name of cfg.names) {
+    if (nameBoundaryRe(name).test(raw)) hits.push(`personal_name:${name.slice(0, 2)}…`);
   }
   return hits;
 }

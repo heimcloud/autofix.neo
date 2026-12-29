@@ -187,7 +187,7 @@ export function renderPublicPage({ metrics, form, enabled, notice = "", error = 
         <input type="text" name="answer" required inputmode="numeric" />
       </div>
       <div class="field full">
-        <p class="page-sub" style="margin:0">Identifying details (IP addresses, emails, hostnames) are stripped before storage. Reports wait for maintainer approval before opening a GitHub issue.</p>
+        <p class="page-sub" style="margin:0">Personal data (names, hostnames, emails, phone numbers, IP addresses) is always censored before anything is posted to GitHub. Reports wait for maintainer approval before opening a GitHub issue.</p>
       </div>
       <div class="field actions">
         <button class="btn primary" type="submit">Submit report</button>

@@ -557,6 +557,13 @@
                           rank = 10;
                         }
                         // uiOpt ({label = "Extra hostnames to redact";} // advGroup));
+                      names = mkOption ({
+                          type = types.listOf types.str;
+                          default = [];
+                          description = "Personal names, company names, and private terms stripped before anything is posted to GitHub.";
+                          rank = 15;
+                        }
+                        // uiOpt ({label = "Personal names and terms to redact";} // advGroup));
                       patterns = mkOption ({
                           type = types.listOf types.str;
                           default = [];

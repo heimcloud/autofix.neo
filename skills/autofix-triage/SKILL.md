@@ -13,7 +13,7 @@ A prompt file describes one incident by: `incident_id`, `report_hash`, `unit`, `
 
 ## Rules
 
-- Do not invent or ask for customer identifiers, hostnames, IPs, emails, or plugin URLs with slugs.
+- Do not invent, repeat, or ask for personal names, customer identifiers, company names, hostnames, IPs, emails, phone numbers, or plugin URLs with slugs.
 - Refer to the incident only by its incident number and `report_hash`.
 - Prefer class `software` vs `human_config` vs `unknown`.
 - Set `fixable` true only if a minimal Neo/module change on a fork branch is likely to help.

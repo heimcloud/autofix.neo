@@ -12,6 +12,7 @@ import {
   seedRepositoriesIfEmpty,
   listRepositories,
   listWatchers,
+  listDistinctCustomerRepoSlugs,
 } from "./lib/db.js";
 import { enqueueJob, getForkPushTokenState, syncReposFile, syncWatchersFile } from "./lib/queue.js";
 import { ingestResultsDir, startResultsIngestLoop } from "./lib/results.js";
@@ -19,7 +20,7 @@ import { createAdminRouter, getAdminConfig } from "./lib/admin.js";
 import { getGithubTokenConfigured, getAllowlist } from "./lib/github.js";
 import { createPublicRouter } from "./lib/public.js";
 import { loadTargets } from "./lib/targets.js";
-import { redactIdentifyingDetails, getExtraRedactSlugs } from "./lib/redact.js";
+import { redactIdentifyingDetails, mergeKnownSlugs, getExtraRedactSlugs } from "./lib/redact.js";
 import { notifyAll } from "./lib/web-push.js";
 
 const PORT = Number(process.env.PORT || 3000);
@@ -114,12 +115,12 @@ app.post("/api/incidents", requireIngestSecret, (req, res) => {
     const { incident, created } = upsertIncident(body);
     if (created) {
       try {
-        const extra = getExtraRedactSlugs();
+        const knownSlugs = mergeKnownSlugs(listDistinctCustomerRepoSlugs(), ...getExtraRedactSlugs());
         const title = redactIdentifyingDetails(
           String(incident.title || (incident.unit ? `Incident in ${incident.unit}` : `Incident #${incident.id}`)),
-          { knownSlugs: extra },
+          { knownSlugs },
         ).slice(0, 120);
-        const excerpt = redactIdentifyingDetails(String(incident.logs_excerpt || ""), { knownSlugs: extra }).slice(0, 2000);
+        const excerpt = redactIdentifyingDetails(String(incident.logs_excerpt || ""), { knownSlugs }).slice(0, 2000);
         const defaultRepo = incident.target_repo || incident.target_hint || listRepositories()[0]?.slug || "";
         const { decision, created: decCreated } = upsertDecision({
           kind: "incident_to_issue",

@@ -15,7 +15,7 @@ const { getDb, upsertIncident, listDistinctCustomerRepoSlugs } = await import(
   "../lib/db.js"
 );
 const { buildAnonymousPrPayload } = await import("../lib/github.js");
-const { redactIdentifyingDetails } = await import("../lib/redact.js");
+const { redactIdentifyingDetails, findIdentifierHits } = await import("../lib/redact.js");
 
 const SEED_SLUG = "ZZTEST0000";
 const SEED_HOST = "labhost-a";
@@ -164,5 +164,62 @@ test("redactIdentifyingDetails preserves code filenames and flake attr paths whi
   assert.equal(clean.includes("ops.example.ch"), false, clean);
   assert.equal(clean.includes("sub.private.sh"), false, clean);
   assert.equal(clean.includes("mybox.sh"), false, clean);
+});
+
+test("redactIdentifyingDetails strips personal names, phones, SSH/macOS/Windows paths, NixOS host strings, and board metadata", () => {
+  process.env.OPS_REDACT_NAMES = "Alice Example,Bob";
+  try {
+    const dirty = [
+      "- Board: Company, column Backlog",
+      "- Link: https://board.private.example/card/545",
+      "- Owner: Guy",
+      "- Created: 2026-12-29 16:21 UTC by Guy",
+      "Requested by Alice Example (tel +41 79 123 45 67) and Bob.",
+      "SSH homeserver@privbox or root@localhost",
+      "Paths /Users/alice/work and C:\\Users\\bob\\neo",
+      "System nixos-system-unlistedbox-26.05.20261229.abc1234",
+      "Reported by Autofix in nix/modules/core/container.nix",
+      "+99 88 77 66",
+    ].join("\n");
+
+    const clean = redactIdentifyingDetails(dirty);
+    for (const bad of [
+      "Company, column Backlog",
+      "board.private.example",
+      "Guy",
+      "Alice Example",
+      "Bob",
+      "+41 79 123 45 67",
+      "privbox",
+      "/Users/alice",
+      "C:\\Users\\bob",
+      "unlistedbox",
+    ]) {
+      assert.equal(clean.includes(bad), false, `still contains ${bad}:\n${clean}`);
+    }
+    assert.match(clean, /root@localhost/);
+    assert.match(clean, /Reported by Autofix/);
+    assert.match(clean, /nix\/modules\/core\/container\.nix/);
+    assert.match(clean, /\(tel \[redacted-phone\]\)/);
+    assert.match(clean, /^\+99 88 77 66$/m);
+    assert.match(clean, /\[redacted-name\]/);
+    assert.match(clean, /\[redacted-phone\]/);
+    assert.match(clean, /\/Users\/\[redacted-user\]/);
+    assert.match(clean, /C:\\Users\\\[redacted-user\]/);
+    assert.match(clean, /homeserver@\[redacted-host\]/);
+    assert.match(clean, /nixos-system-\[redacted-host\]-26\.05/);
+
+    // Fail-closed gate catches configured names, phones, SSH hosts, and macOS/Windows paths.
+    assert.ok(findIdentifierHits("Asked by Alice Example").some((h) => h.startsWith("personal_name:")));
+    assert.ok(findIdentifierHits("Call +41 79 123 45 67 now").includes("phone"));
+    assert.ok(findIdentifierHits("ssh admin@secretbox").some((h) => h.startsWith("ssh_host:")));
+    assert.equal(findIdentifierHits("ssh root@localhost").length, 0);
+    assert.ok(findIdentifierHits("/Users/alice/foo").includes("home_path"));
+    assert.ok(findIdentifierHits("C:\\Users\\alice\\foo").includes("home_path"));
+    // Unified diff added numeric line must not trip phone detector.
+    assert.equal(findIdentifierHits("+41 79 123 45 67\n+99 88 77 66").length, 0);
+  } finally {
+    delete process.env.OPS_REDACT_NAMES;
+  }
 });
 

@@ -372,9 +372,111 @@ function findExistingAssistComment(cfg, repo, number, marker) {
   return match ? Number(match.id) : null;
 }
 
+/**
+ * Mandatory fail-closed personal-data censorship pass for EVERY text posted to
+ * a public GitHub issue, pull request, or comment.
+ *
+ * Pipeline:
+ *  1. Deterministic pre-redaction (`redactIdentifyingDetails`) strips known
+ *     slugs, configured hostnames/names/patterns, emails, IPs, phones, URLs,
+ *     home paths, SSH user@host strings, and board metadata before Hermes sees
+ *     the text.
+ *  2. Sandboxed Hermes (`autofix-censor` skill in an empty workspace with zero
+ *     tokens and zero repo access) strips arbitrary personal names, unknown
+ *     hostnames, company/customer names, private app names, and internal card
+ *     metadata while preserving technical content.
+ *  3. Deterministic post-redaction + fail-closed `findIdentifierHits` gate.
+ *
+ * Fails closed: if Hermes errors, times out, returns invalid JSON, or any
+ * identifier hit remains, returns `{ ok: false, reason }` and NEVER falls back
+ * to posting uncensored text.
+ */
+export function censorForPublicGithub(cfg, { kind = "issue", repo = "", title = "", body = "" } = {}) {
+  const slugs = getExtraRedactSlugs();
+  const preTitle = title ? redactIdentifyingDetails(String(title), { knownSlugs: slugs }).trim() : "";
+  const preBody = redactIdentifyingDetails(String(body || ""), { knownSlugs: slugs }).trim();
+  const needsTitle = kind === "issue" || kind === "pr";
+
+  fs.mkdirSync(cfg.scratchRoot, { recursive: true });
+  const scratchDir = fs.mkdtempSync(path.join(cfg.scratchRoot, `censor-${kind}-`));
+  try {
+    const emptyRepoDir = path.join(scratchDir, "empty");
+    fs.mkdirSync(emptyRepoDir, { recursive: true, mode: 0o700 });
+    const prompt = [
+      `Use the autofix-censor skill to strictly censor all personal, customer, and private infrastructure data before posting this ${kind} to the public GitHub repository ${repo || "(public repo)"}.`,
+      `Content kind: ${kind}`,
+      "Rules reminder: remove ALL person names (first, last, full, nicknames), ALL private hostnames/server names, ALL company/customer names, ALL internal board/card headers and ticket numbers, ALL private/internal app names, emails, phone numbers, addresses, private IPs, private domains/URLs, home paths, and secrets. Keep all technical details intact. Do NOT run any shell commands or tools.",
+      needsTitle ? `Title:\n${preTitle}` : "",
+      `Body:\n${preBody}`,
+      'Respond ONLY with one fenced ```json block: {"status":"clean","title":"...","body":"...","redacted_categories":["..."]}',
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const hr = runHermesSandboxed({
+      hermesBin: cfg.hermesBin,
+      bwrapBin: cfg.bwrapBin,
+      sandbox: cfg.sandbox,
+      sourceHermesHome: cfg.hermesHome,
+      scratchDir: path.join(scratchDir, "censor"),
+      repoDir: emptyRepoDir,
+      cargoTargetDir: "",
+      prompt,
+      skill: "autofix-censor",
+      maxIterations: 4,
+      timeoutMs: Math.min(cfg.timeoutMs || 180_000, 180_000),
+      gitAuthorName: cfg.botLogin || "autofix-bot",
+      gitAuthorEmail: `${cfg.botLogin || "autofix-bot"}@users.noreply.github.com`,
+      skillNames: ["autofix-censor"],
+    });
+
+    const parsed = parseHermesJson(hr.stdout);
+    if (hr.error || (hr.status != null && hr.status !== 0)) {
+      const detail = String(hr.error || hr.stderr || `exit ${hr.status}`).slice(0, 200);
+      return { ok: false, reason: `pii_censor_hermes_failed: ${detail}` };
+    }
+    if (!parsed || String(parsed.status || "").toLowerCase() !== "clean") {
+      return { ok: false, reason: `pii_censor_refused: status=${String(parsed?.status || "missing")}` };
+    }
+
+    const rawOutTitle = needsTitle ? String(parsed.title || "").replace(/\s+/g, " ").trim() : "";
+    const rawOutBody = String(parsed.body || "").trim();
+    if (needsTitle && !rawOutTitle) {
+      return { ok: false, reason: "pii_censor_empty_title" };
+    }
+    if (!rawOutBody) {
+      return { ok: false, reason: "pii_censor_empty_body" };
+    }
+
+    const cleanTitle = needsTitle
+      ? redactIdentifyingDetails(rawOutTitle, { knownSlugs: slugs }).replace(/\s+/g, " ").trim().slice(0, 240)
+      : "";
+    const cleanBody = redactIdentifyingDetails(rawOutBody, { knownSlugs: slugs }).trim();
+    const hits = findIdentifierHits(`${cleanTitle}\n${cleanBody}`, { knownSlugs: slugs });
+    if (hits.length) {
+      return { ok: false, reason: `pii_censor_gate_blocked: ${hits.join(",")}` };
+    }
+
+    return {
+      ok: true,
+      title: cleanTitle,
+      body: cleanBody,
+      redacted_categories: Array.isArray(parsed.redacted_categories)
+        ? parsed.redacted_categories.map((x) => String(x).slice(0, 40)).slice(0, 20)
+        : [],
+    };
+  } finally {
+    safeRmSync(scratchDir);
+  }
+}
+
 function postOrUpdateComment(cfg, repo, number, marker, bodyText, knownCommentId = null) {
-  const safeBody = redactIdentifyingDetails(bodyText, { knownSlugs: getExtraRedactSlugs() });
-  const fullBody = safeBody.includes(marker) ? safeBody : `${marker}\n${safeBody}`;
+  const censored = censorForPublicGithub(cfg, { kind: "comment", repo, body: bodyText });
+  if (!censored.ok) {
+    log(`comment blocked by PII censor on ${repo}#${number}: ${censored.reason}`);
+    return { ok: false, reason: `comment blocked by PII censor (${censored.reason})` };
+  }
+  const fullBody = censored.body.includes(marker) ? censored.body : `${marker}\n${censored.body}`;
   const hits = findIdentifierHits(fullBody, { knownSlugs: getExtraRedactSlugs() });
   if (hits.length) {
     return { ok: false, reason: `comment blocked by redaction gate (${hits.length} hit(s))` };
@@ -759,9 +861,18 @@ function cloneRepoAtBase(cfg, target, branchName, scratchDir) {
 }
 
 function openBotPr(cfg, target, { branch, baseRef, title, body, marker }) {
-  const safeTitle = redactIdentifyingDetails(String(title || "Automated update"), { knownSlugs: getExtraRedactSlugs() }).slice(0, 240);
-  const rawBody = redactIdentifyingDetails(String(body || ""), { knownSlugs: getExtraRedactSlugs() });
-  const fullBody = rawBody.includes(marker) ? rawBody : `${marker}\n${rawBody}`;
+  const censored = censorForPublicGithub(cfg, {
+    kind: "pr",
+    repo: target.upstream,
+    title: String(title || "Automated update"),
+    body: String(body || ""),
+  });
+  if (!censored.ok) {
+    log(`PR creation blocked by PII censor on ${target.upstream}: ${censored.reason}`);
+    return { ok: false, reason: `PR blocked by PII censor (${censored.reason})` };
+  }
+  const safeTitle = censored.title.slice(0, 240);
+  const fullBody = censored.body.includes(marker) ? censored.body : `${marker}\n${censored.body}`;
   const head = target.fork ? `${target.fork.split("/")[0]}:${branch}` : branch;
   const payload = { title: safeTitle, body: fullBody, head, base: baseRef };
   if (target.fork && target.fork.split("/")[1] !== target.upstream.split("/")[1]) {
@@ -792,6 +903,7 @@ export function runIssueFix(cfg, target, issue, { note = "" } = {}) {
       target.custom_instructions ? `Repo instructions: ${target.custom_instructions}` : "",
       note ? `Owner instruction: ${note}` : "",
       `Base branch: ${baseRef}. Do NOT push; commit cleanly to branch ${branch}.`,
+      "Privacy rule: NEVER include personal names, private hostnames, company/customer names, internal ticket/board IDs, emails, phone numbers, private IPs, or secrets in code, comments, commit messages, PR title, or PR body.",
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -1042,12 +1154,38 @@ function drainManualJobs(cfg) {
         const target = findTarget(cfg.targets, job.repo);
         if (!target) throw new Error(`repo ${job.repo} not configured`);
         const p = job.payload || {};
+        const rawTitle = String(p.issue_title || "Anonymized incident report").slice(0, 240);
+        const rawBody = String(p.issue_body || "Reported via Autofix.");
+        const censored = censorForPublicGithub(cfg, {
+          kind: "issue",
+          repo: target.upstream,
+          title: rawTitle,
+          body: rawBody,
+        });
+        if (!censored.ok) {
+          const reason = `Refused to open GitHub issue on ${target.upstream}: personal data censorship failed (${censored.reason})`;
+          log(reason);
+          writeResultFile(cfg, "issue-censor-blocked", {
+            kind: "issue_fix",
+            repo: target.upstream,
+            issue_number: 0,
+            title: "Blocked by personal data censor",
+            status: "error",
+            summary: reason,
+            notify: {
+              title: `Blocked GitHub issue on ${target.upstream}`,
+              body: `Personal data censor failed closed (${censored.reason}). Nothing was posted to GitHub.`,
+              url: "/admin/inbox",
+            },
+          });
+          throw new Error(reason);
+        }
         const issueRes = callPrApi(cfg, {
           method: "POST",
           path: `/repos/${target.upstream}/issues`,
           body: {
-            title: String(p.issue_title || "Anonymized incident report").slice(0, 240),
-            body: String(p.issue_body || "Reported via Autofix."),
+            title: censored.title.slice(0, 240),
+            body: censored.body,
           },
         });
         if (!issueRes.ok || issueRes.status < 200 || issueRes.status >= 300 || !issueRes.data?.number) {

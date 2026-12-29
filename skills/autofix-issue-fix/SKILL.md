@@ -14,7 +14,7 @@ You are resolving a GitHub issue inside an isolated bubblewrap sandbox checkout 
 3. Implement the smallest clean, well-tested fix on the current branch and create a clean commit matching the repository's commit conventions.
 4. Run the relevant build, lint, format, and test checks until green.
 5. NEVER run `git push` (the host pushes verified commits outside the sandbox after redaction checks).
-6. NEVER include hostnames, private IP addresses, or secrets.
+6. NEVER include personal data of any kind: no human names, hostnames, company/customer names, internal board/card IDs, emails, phone numbers, private IP addresses, private domains, home paths, or secrets — in code, comments, commit messages, PR title, or PR body.
 7. If the issue is ambiguous, requires a breaking design decision, or cannot be verified safely, leave the working tree clean and return `outcome: "needs_decision"` with clear options.
 
 ## Output format

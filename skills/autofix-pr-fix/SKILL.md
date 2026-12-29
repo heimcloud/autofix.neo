@@ -16,7 +16,7 @@ You are fixing issues on a pull request inside an isolated bubblewrap sandbox ch
    - For commit-message rule failures (`tools/ci/commits.sh`): reword the offending commit(s) to match `<area>: <what changes>` (<=100 chars, no `feat:`/`fix:`, no emoji, no trailing period, no AI trailers) while keeping the code diff intact.
    - For lint/test/check failures: fix the root cause, re-run the relevant check(s) until green, and commit cleanly.
 4. NEVER run `git push` (the host pushes verified commits outside the sandbox after redaction checks).
-5. NEVER include hostnames, private IP addresses, or secrets in code or commit messages.
+5. NEVER include personal data of any kind: no human names, hostnames, company/customer names, emails, phone numbers, private IP addresses, private domains, home paths, or secrets in code, commit messages, or comments.
 6. If fixing the issue requires a design, product, or breaking-change decision from the owner, leave the working tree clean and return `outcome: "needs_decision"` with clear options instead of guessing.
 
 ## Output format

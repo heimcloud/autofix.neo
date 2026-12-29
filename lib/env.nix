@@ -30,6 +30,7 @@ in {
   redactEnv = lib.filterAttrs (_: v: v != "") {
     OPS_PUBLIC_OWNERS = lib.concatStringsSep "," owners;
     OPS_REDACT_HOSTNAMES = lib.concatStringsSep "," hostnames;
+    OPS_REDACT_NAMES = lib.concatStringsSep "," (lib.unique (lib.filter (n: n != "") (cfg.redact.names or [])));
     OPS_REDACT_PATTERNS = lib.concatStringsSep " " cfg.redact.patterns;
   };
 }

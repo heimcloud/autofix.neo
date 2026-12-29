@@ -179,7 +179,7 @@ fi
   git(forkWork, ["push", "-u", "origin", "fix/demo"]);
   const prHeadSha = git(forkWork, ["rev-parse", "HEAD"]);
 
-  // Fake Hermes script: on fix prompt, rewords the bad commit; on review prompt, returns approve JSON
+  // Fake Hermes script: handles autofix-censor, autofix-pr-fix, and autofix-pr-review
   const fakeHermes = path.join(root, "fake-hermes.sh");
   const hermesLog = path.join(root, "hermes-calls.log");
   fs.writeFileSync(
@@ -189,7 +189,16 @@ set -euo pipefail
 prompt_file="\${@: -1}"
 prompt="$(cat "$prompt_file")"
 echo "$prompt" >> "${hermesLog}"
-if echo "$prompt" | grep -q "autofix-pr-fix"; then
+if echo "$prompt" | grep -q "autofix-censor"; then
+  node -e '
+    const fs = require("fs");
+    const p = fs.readFileSync(process.argv[1], "utf8");
+    const m = p.match(/Body:\\n([\\s\\S]*?)\\n\\nRespond ONLY/);
+    const body = (m ? m[1] : "Sanitized comment").trim();
+    const out = { status: "clean", title: "", body, redacted_categories: [] };
+    console.log("\`\`\`json\\n" + JSON.stringify(out) + "\\n\`\`\`");
+  ' "$prompt_file"
+elif echo "$prompt" | grep -q "autofix-pr-fix"; then
   git commit --amend -m "docs: update readme greeting" >/dev/null
   cat <<'EOF'
 \`\`\`json
@@ -348,6 +357,166 @@ fi
     const hermesPromptLog = fs.readFileSync(hermesLog, "utf8");
     assert.doesNotMatch(hermesPromptLog, /pull request #10/);
     assert.match(hermesPromptLog, /pull request #11/);
+    assert.match(hermesPromptLog, /autofix-censor/);
+  } finally {
+    apiServer.closeAllConnections?.();
+    apiServer.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("create_issue_and_fix always censors personal data via autofix-censor and fails closed when censor fails", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "neo-pr-censor-e2e-"));
+  const gitBase = path.join(root, "git");
+  const dataDir = path.join(root, "data");
+  const stateDir = path.join(root, "state");
+  const scratchRoot = path.join(root, "scratch");
+  const hermesHome = path.join(root, "hermes-home");
+  fs.mkdirSync(path.join(gitBase, "madebydamo"), { recursive: true });
+  fs.mkdirSync(path.join(hermesHome, "skills"), { recursive: true });
+  fs.mkdirSync(path.join(dataDir, "queue", "pr-assist"), { recursive: true });
+
+  const upstreamBare = path.join(gitBase, "madebydamo", "neo.git");
+  git(root, ["init", "--bare", upstreamBare]);
+  const work = path.join(root, "seed");
+  git(root, ["clone", upstreamBare, work]);
+  git(work, ["checkout", "-b", "dev"]);
+  fs.writeFileSync(path.join(work, "README.md"), "hello\n");
+  git(work, ["add", "."]);
+  git(work, ["commit", "-m", "ci: initial commit"]);
+  git(work, ["push", "-u", "origin", "dev"]);
+
+  const tokenFile = path.join(root, "github.token");
+  fs.writeFileSync(tokenFile, "ghp_0123456789abcdef0123456789abcdef0123", { mode: 0o600 });
+
+  const createdIssues = [];
+  const apiServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const bodyStr = Buffer.concat(chunks).toString("utf8");
+      const url = new URL(req.url, "http://127.0.0.1");
+      res.setHeader("content-type", "application/json");
+      if (req.method === "GET" && url.pathname === "/repos/madebydamo/neo/pulls") {
+        res.end(JSON.stringify([]));
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/repos/madebydamo/neo/issues") {
+        res.end(JSON.stringify([]));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/repos/madebydamo/neo/issues") {
+        const payload = JSON.parse(bodyStr);
+        const created = { number: 44 + createdIssues.length, title: payload.title, body: payload.body, html_url: "https://github.com/madebydamo/neo/issues/44" };
+        createdIssues.push(created);
+        res.statusCode = 201;
+        res.end(JSON.stringify(created));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ message: `unhandled ${req.method} ${url.pathname}` }));
+    });
+  });
+  await new Promise((resolve) => apiServer.listen(0, "127.0.0.1", resolve));
+  const apiBase = `http://127.0.0.1:${apiServer.address().port}`;
+
+  const workerBin = new URL("../../scripts/autofix/worker.mjs", import.meta.url).pathname;
+  const prWrapperBin = new URL("../../scripts/autofix/pr-wrapper.mjs", import.meta.url).pathname;
+  const prPushBin = new URL("../../scripts/autofix/pr-push.mjs", import.meta.url).pathname;
+
+  const runWorker = (hermesBin) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [workerBin, "--pr-assist"], {
+        env: {
+          ...process.env,
+          OPS_DATA_DIR: dataDir,
+          OPS_PR_ASSIST: "1",
+          OPS_PR_ASSIST_SANDBOX: "false",
+          OPS_PR_ASSIST_TRUSTED_AUTHORS: "madebydamo",
+          OPS_PR_ASSIST_STATE_DIR: stateDir,
+          OPS_PR_ASSIST_SCRATCH: scratchRoot,
+          OPS_TARGETS: JSON.stringify([{ upstream: "madebydamo/neo", fork: "heimcloud/neo", baseRef: "dev" }]),
+          OPS_PR_BOT_LOGIN: "heimcloud",
+          OPS_AUTOFIX_PR_BIN: prWrapperBin,
+          OPS_AUTOFIX_PR_PUSH_BIN: prPushBin,
+          OPS_PR_API_BASE: apiBase,
+          OPS_PR_TOKEN_FILE: tokenFile,
+          OPS_AUTOFIX_GITHUB_BASE: gitBase,
+          HERMES_BIN: hermesBin,
+          HERMES_HOME: hermesHome,
+        },
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => (stdout += d));
+      child.stderr.on("data", (d) => (stderr += d));
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, stdout, stderr }));
+    });
+
+  try {
+    // 1. Fail-closed: if Hermes censor fails, NO GitHub issue may be created.
+    const failingHermes = path.join(root, "fail-hermes.sh");
+    fs.writeFileSync(failingHermes, "#!/usr/bin/env bash\nexit 1\n", { mode: 0o755 });
+    fs.writeFileSync(
+      path.join(dataDir, "queue", "pr-assist", "001-blocked.json"),
+      JSON.stringify({
+        repo: "madebydamo/neo",
+        action: "create_issue_and_fix",
+        payload: {
+          issue_title: "Start public apps on privatehost without waiting",
+          issue_body: "- Created: 2026-12-29 16:21 UTC by Guy\nDamian asked for this on privatehost.",
+        },
+      }),
+    );
+    const r1 = await runWorker(failingHermes);
+    assert.equal(r1.code, 0, r1.stderr);
+    assert.equal(createdIssues.length, 0, "must fail closed and never create uncensored GitHub issue");
+    const blockedRes = fs.readdirSync(path.join(dataDir, "results")).find((f) => f.startsWith("issue-censor-blocked-"));
+    assert.ok(blockedRes, "must record blocked result");
+
+    // 2. Success path: censor strips names, hostnames, board metadata before POST /issues.
+    const censorHermes = path.join(root, "censor-hermes.sh");
+    fs.writeFileSync(
+      censorHermes,
+      `#!/usr/bin/env bash
+set -euo pipefail
+prompt_file="\${@: -1}"
+prompt="$(cat "$prompt_file")"
+if echo "$prompt" | grep -q "autofix-censor"; then
+  cat <<'EOF'
+\`\`\`json
+{"status":"clean","title":"neo: start public apps without waiting for NetBird","body":"## Goal\\n\\nPublic apps on the host should start without waiting for NetBird DNS.","redacted_categories":["person_name","hostname","board_metadata"]}
+\`\`\`
+EOF
+else
+  cat <<'EOF'
+\`\`\`json
+{"outcome":"cannot_fix","summary":"Investigation only"}
+\`\`\`
+EOF
+fi
+`,
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(
+      path.join(dataDir, "queue", "pr-assist", "002-clean.json"),
+      JSON.stringify({
+        repo: "madebydamo/neo",
+        action: "create_issue_and_fix",
+        payload: {
+          issue_title: "neo: start public apps on privatehost (kpi, viewer)",
+          issue_body: "- Board: Company, Backlog\n- Created: 2026-12-29 16:21 UTC by Guy\nDamian asked for this on privatehost.",
+        },
+      }),
+    );
+    const r2 = await runWorker(censorHermes);
+    assert.equal(r2.code, 0, r2.stderr);
+    assert.equal(createdIssues.length, 1);
+    assert.equal(createdIssues[0].title, "neo: start public apps without waiting for NetBird");
+    for (const leak of ["Guy", "Damian", "privatehost", "Company", "kpi", "viewer"]) {
+      assert.equal(`${createdIssues[0].title}\n${createdIssues[0].body}`.includes(leak), false, `leaked ${leak}`);
+    }
   } finally {
     apiServer.closeAllConnections?.();
     apiServer.close();

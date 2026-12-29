@@ -246,6 +246,7 @@ function renderDecisionRow(d, base, { readOnly, repos }) {
       </div>
     </div>
     ${d.summary ? `<p class="row-summary">${escapeHtml(d.summary)}</p>` : ""}
+    ${isIncidentReport && isPending ? `<p class="page-sub" style="margin:0.25rem 0 0">Personal data (names, hostnames, emails, phone numbers, internal board metadata) is automatically censored before creating the GitHub issue.</p>` : ""}
     ${controlsHtml}
   </li>`;
 }

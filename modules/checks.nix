@@ -77,6 +77,7 @@
         redact = {
           termsFile = "/var/lib/autofix-test/redact.env";
           hostnames = ["labhost-b"];
+          names = ["Alice Example"];
           patterns = ["ZZ[0-9]{8}"];
         };
         autofix = allOn;
@@ -97,6 +98,7 @@
       ["on: targets carry fork + paths" (let t = builtins.head (builtins.fromJSON onEnv.OPS_TARGETS); in t.fork == "example-bot/neo" && t.protectedPaths == neoTarget.protectedPaths && !(t ? baseRef))]
       ["on: public owners" (onEnv.OPS_PUBLIC_OWNERS == "example-upstream,example-bot")]
       ["on: redact hostnames incl. own" (onEnv.OPS_REDACT_HOSTNAMES == "labhost-a,labhost-b")]
+      ["on: redact names" (onEnv.OPS_REDACT_NAMES == "Alice Example")]
       ["on: redact patterns" (onEnv.OPS_REDACT_PATTERNS == "ZZ[0-9]{8}")]
       ["on: ingest secret file mounted" (onEnv.OPS_INGEST_SECRET_FILE == "/run/autofix/ingest-secret" && lib.elem "/var/lib/autofix-test/ingest.secret:/run/autofix/ingest-secret:ro" oc.virtualisation.oci-containers.containers.autofix.volumes)]
       ["on: data dir" (lib.elem "/var/neo/DATA/AppData/autofix:/data" oc.virtualisation.oci-containers.containers.autofix.volumes)]
