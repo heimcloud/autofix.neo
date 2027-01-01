@@ -9,17 +9,18 @@ import {
   upsertIncident,
   addIncidentEvent,
   upsertDecision,
+  listDecisions,
   seedRepositoriesIfEmpty,
   listRepositories,
   listWatchers,
   listDistinctCustomerRepoSlugs,
 } from "./lib/db.js";
-import { enqueueJob, getForkPushTokenState, syncReposFile, syncWatchersFile } from "./lib/queue.js";
+import { enqueueJob, enqueuePrAssistJob, getForkPushTokenState, syncReposFile, syncWatchersFile } from "./lib/queue.js";
 import { ingestResultsDir, startResultsIngestLoop } from "./lib/results.js";
 import { createAdminRouter, getAdminConfig } from "./lib/admin.js";
 import { getGithubTokenConfigured, getAllowlist } from "./lib/github.js";
 import { createPublicRouter } from "./lib/public.js";
-import { loadTargets } from "./lib/targets.js";
+import { loadTargets, isSlug } from "./lib/targets.js";
 import { redactIdentifyingDetails, mergeKnownSlugs, getExtraRedactSlugs } from "./lib/redact.js";
 import { notifyAll } from "./lib/web-push.js";
 
@@ -109,6 +110,48 @@ app.get("/health", (_req, res) => {
 
 app.use(createPublicRouter({ adminPath: ADMIN_ENABLED ? ADMIN_PATH : "" }));
 
+function pickConfiguredRepo(repos, candidates = [], hintText = "") {
+  const active = (repos || []).filter((r) => r && r.enabled !== 0 && r.enabled !== false && isSlug(r.slug));
+  const pool = active.length ? active : (repos || []).filter((r) => r && isSlug(r.slug));
+  if (!pool.length) return "";
+  for (const cand of candidates) {
+    const clean = String(cand || "").trim();
+    if (!isSlug(clean)) continue;
+    const hit = pool.find((r) => r.slug.toLowerCase() === clean.toLowerCase());
+    if (hit) return hit.slug;
+  }
+  const lower = String(hintText || "").toLowerCase();
+  if (lower) {
+    // Match specific non-generic repo names (e.g. highsea.neo) before falling back to */neo
+    const named = pool
+      .map((r) => ({ slug: r.slug, name: r.slug.split("/")[1].toLowerCase().replace(/\.neo$/, "") }))
+      .filter((x) => x.name && x.name !== "neo" && x.name.length >= 3)
+      .sort((a, b) => b.name.length - a.name.length);
+    for (const item of named) {
+      if (lower.includes(item.name)) return item.slug;
+    }
+  }
+  const neoRepo = pool.find((r) => r.slug.toLowerCase().endsWith("/neo"));
+  return (neoRepo || pool[0]).slug;
+}
+
+function recentDecisionContext() {
+  try {
+    return listDecisions({ status: "all", limit: 15 })
+      .filter((d) => d.status === "pending" || d.status === "resolved")
+      .slice(0, 12)
+      .map((d) => ({
+        id: d.id,
+        status: d.status,
+        repo: d.repo || "",
+        title: String(d.title || "").slice(0, 120),
+        summary: String(d.summary || "").slice(0, 220),
+      }));
+  } catch {
+    return [];
+  }
+}
+
 app.post("/api/incidents", requireIngestSecret, (req, res) => {
   try {
     const body = req.body && typeof req.body === "object" ? req.body : {};
@@ -120,40 +163,68 @@ app.post("/api/incidents", requireIngestSecret, (req, res) => {
           String(incident.title || (incident.unit ? `Incident in ${incident.unit}` : `Incident #${incident.id}`)),
           { knownSlugs },
         ).slice(0, 120);
-        const excerpt = redactIdentifyingDetails(String(incident.logs_excerpt || ""), { knownSlugs }).slice(0, 2000);
-        const defaultRepo = incident.target_repo || incident.target_hint || listRepositories()[0]?.slug || "";
-        const { decision, created: decCreated } = upsertDecision({
-          kind: "incident_to_issue",
-          ref_key: `incident-report:${incident.id}`,
-          repo: defaultRepo || null,
-          incident_id: incident.id,
-          title: `Approve anonymized report: ${title}`,
-          summary: excerpt.slice(0, 260) || "Incoming incident report anonymized and waiting for your approval to open a GitHub issue.",
-          options: [
-            { value: "create_issue_and_fix", label: "Create GitHub issue & fix", tone: "primary" },
-            { value: "ignore", label: "Dismiss", tone: "secondary" },
-          ],
-          payload: {
+        const excerpt = redactIdentifyingDetails(String(incident.logs_excerpt || ""), { knownSlugs }).slice(0, 3000);
+        const repos = listRepositories();
+        const defaultRepo = pickConfiguredRepo(
+          repos,
+          [incident.target_repo, incident.target_hint],
+          `${incident.unit || ""}\n${incident.target_hint || ""}\n${excerpt}`,
+        );
+        const prAssistOn = ["1", "true", "yes", "on"].includes(String(process.env.OPS_PR_ASSIST || "").toLowerCase());
+        if (prAssistOn && defaultRepo) {
+          enqueuePrAssistJob({
+            repo: defaultRepo,
+            action: "analyze_report",
+            approved: true,
+            payload: {
+              incident_id: incident.id,
+              source: incident.source || "reporter",
+              request_type: incident.request_type || "bug",
+              unit: redactIdentifyingDetails(String(incident.unit || ""), { knownSlugs }),
+              severity: String(incident.severity || ""),
+              title,
+              report_body: excerpt,
+              available_repos: repos.filter((r) => r.enabled !== 0).map((r) => r.slug),
+              recent_decisions: recentDecisionContext(),
+            },
+          });
+          addIncidentEvent(incident.id, "analysis_enqueued", `Deep analysis queued on ${defaultRepo} before raising an Inbox decision`, {
+            repo: defaultRepo,
+          });
+        } else {
+          const { decision, created: decCreated } = upsertDecision({
+            kind: "incident_to_issue",
+            ref_key: `incident-report:${incident.id}`,
+            repo: defaultRepo || null,
             incident_id: incident.id,
-            issue_title: title,
-            issue_body: excerpt,
-            default_repo: defaultRepo,
-          },
-        });
-        if (decCreated && decision) {
-          Promise.resolve()
-            .then(() =>
-              notifyAll({
-                title: decision.title,
-                body: "Tap to review anonymized report and open a GitHub issue.",
-                url: "/admin/inbox",
-                tag: `decision-${decision.id}`,
-              }),
-            )
-            .catch(() => {});
+            title: `Approve anonymized report: ${title}`,
+            summary: excerpt.slice(0, 260) || "Incoming incident report anonymized and waiting for your approval to open a GitHub issue.",
+            options: [
+              { value: "create_issue_and_fix", label: "Create GitHub issue & fix", tone: "primary" },
+              { value: "ignore", label: "Dismiss", tone: "secondary" },
+            ],
+            payload: {
+              incident_id: incident.id,
+              issue_title: title,
+              issue_body: excerpt,
+              default_repo: defaultRepo,
+            },
+          });
+          if (decCreated && decision) {
+            Promise.resolve()
+              .then(() =>
+                notifyAll({
+                  title: decision.title,
+                  body: "Tap to review anonymized report and open a GitHub issue.",
+                  url: "/admin/inbox",
+                  tag: `decision-${decision.id}`,
+                }),
+              )
+              .catch(() => {});
+          }
         }
       } catch (err) {
-        console.error("[ingest] incident_to_issue decision failed", err?.message || err);
+        console.error("[ingest] report analysis / decision failed", err?.message || err);
       }
     }
     if (created && ["1", "true", "yes", "on"].includes(String(process.env.OPS_AUTOTRIAGE || "").toLowerCase())) {

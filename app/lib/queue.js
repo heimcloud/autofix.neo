@@ -549,7 +549,15 @@ export function enqueuePrAssistJob({
   const n = pr_number != null && pr_number !== "" ? Number(pr_number) : null;
   const inum = issue_number != null && issue_number !== "" ? Number(issue_number) : null;
   const wid = watcher_id != null && watcher_id !== "" ? Number(watcher_id) : null;
-  const noPrRequired = ["sync", "run_watcher", "create_issue_and_fix", "fix_issue"].includes(action);
+  const noPrRequired = [
+    "sync",
+    "run_watcher",
+    "create_issue_and_fix",
+    "fix_issue",
+    "analyze_report",
+    "analyze_issue",
+    "implement_option",
+  ].includes(action);
   if (!noPrRequired && (!cleanRepo || !Number.isInteger(n) || n < 1)) {
     throw new QueueError("bad_pr_job", "repo and pr_number are required");
   }

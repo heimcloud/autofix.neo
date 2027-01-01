@@ -20,6 +20,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { loadDynamicRepos, findTarget, forkOwner, LOGIN_RE } from "../../app/lib/targets.js";
 import { redactIdentifyingDetails, findIdentifierHits, getExtraRedactSlugs } from "../../app/lib/redact.js";
@@ -33,6 +34,7 @@ export const REVIEW_MARKER = "<!-- neo-ai-review -->";
 export const AUTOFIX_MARKER = "<!-- neo-pr-autofix -->";
 export const WATCHER_MARKER = "<!-- neo-watcher -->";
 export const ISSUE_FIX_MARKER = "<!-- neo-issue-fix -->";
+export const AUTO_MERGE_MARKER = "<!-- neo-auto-merge -->";
 
 export function prAssistConfig(env = process.env) {
   const dataDir = env.OPS_DATA_DIR || "/var/neo/DATA/AppData/autofix";
@@ -885,25 +887,182 @@ function openBotPr(cfg, target, { branch, baseRef, title, body, marker }) {
   return { ok: true, number: Number(res.data?.number || 0), url: res.data?.html_url || "" };
 }
 
-/** Run sandboxed Hermes to fix a GitHub issue and open a PR referencing Fixes #N. */
-export function runIssueFix(cfg, target, issue, { note = "" } = {}) {
-  const repo = target.upstream;
-  const num = Number(issue.number);
-  const branch = `autofix/issue-${num}`;
-  fs.mkdirSync(cfg.scratchRoot, { recursive: true });
-  const scratchDir = fs.mkdtempSync(path.join(cfg.scratchRoot, `issue-${num}-`));
+/** Strip Hermes CLI session footer noise from fallback error/summary strings. */
+export function cleanHermesText(text, fallback = "") {
+  const cleaned = String(text || "")
+    .replace(/^\s*session_id:\s*local-[0-9a-f]+\s*$/gim, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return cleaned || fallback;
+}
+
+/** Pick the best configured target for a report or feature request. */
+export function pickTargetForReport(targets, preferredSlug, hintText = "") {
+  const active = (targets || []).filter((t) => t && t.enabled !== false);
+  const pool = active.length ? active : (targets || []).filter(Boolean);
+  if (!pool.length) return null;
+  if (preferredSlug) {
+    const exact = findTarget(pool, preferredSlug);
+    if (exact) return exact;
+  }
+  const lower = String(hintText || "").toLowerCase();
+  if (lower) {
+    const named = pool
+      .map((t) => ({ target: t, name: String(t.upstream || "").split("/")[1]?.toLowerCase().replace(/\.neo$/, "") || "" }))
+      .filter((x) => x.name && x.name !== "neo" && x.name.length >= 3)
+      .sort((a, b) => b.name.length - a.name.length);
+    for (const item of named) {
+      if (lower.includes(item.name)) return item.target;
+    }
+  }
+  return pool.find((t) => String(t.upstream || "").toLowerCase().endsWith("/neo")) || pool[0];
+}
+
+/** Normalize 1-4 deep-analysis repair/feature options into a strict schema. */
+export function normalizeAnalysisOptions(rawOptions) {
+  if (!Array.isArray(rawOptions)) return [];
+  const out = [];
+  const seenIds = new Set();
+  for (let i = 0; i < rawOptions.length && out.length < 4; i += 1) {
+    const o = rawOptions[i];
+    if (!o || typeof o !== "object") continue;
+    const rawId = String(o.id || `opt_${out.length + 1}`)
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, "_");
+    const id = rawId && rawId !== "ignore" && rawId !== "dismiss" && !seenIds.has(rawId) ? rawId : `opt_${out.length + 1}`;
+    const label = String(o.label || o.title || "").replace(/\s+/g, " ").trim().slice(0, 72);
+    const description = String(o.description || o.tradeoff || "").replace(/\s+/g, " ").trim().slice(0, 400);
+    const plan = String(o.plan || description || label).trim().slice(0, 2000);
+    if (!label) continue;
+    seenIds.add(id);
+    out.push({
+      id,
+      label,
+      recommended: Boolean(o.recommended) || out.length === 0,
+      description,
+      plan,
+    });
+  }
+  // Ensure exactly one option is marked recommended (first recommended, else first)
+  let hasRec = false;
+  for (const o of out) {
+    if (o.recommended && !hasRec) hasRec = true;
+    else o.recommended = false;
+  }
+  if (out.length && !hasRec) out[0].recommended = true;
+  return out;
+}
+
+function tryPrAssistLock(cfg) {
+  const lockPath = path.join(cfg.stateDir, "pr-assist.lock");
+  fs.mkdirSync(cfg.stateDir, { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      fs.writeFileSync(fd, String(process.pid));
+      return { fd, lockPath };
+    } catch (err) {
+      if (err.code !== "EEXIST") return null;
+      let pid = 0;
+      try {
+        pid = Number(fs.readFileSync(lockPath, "utf8").trim());
+      } catch {
+        /* ignore */
+      }
+      let alive = false;
+      if (pid > 0 && pid !== process.pid) {
+        try {
+          process.kill(pid, 0);
+          alive = true;
+        } catch (e) {
+          alive = e.code === "EPERM";
+        }
+      }
+      if (alive) return null;
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return null;
+}
+
+function releasePrAssistLock(lock) {
+  if (!lock) return;
   try {
-    const { repoDir, baseRef, baseSha } = cloneRepoAtBase(cfg, target, branch, scratchDir);
+    fs.closeSync(lock.fd);
+  } catch {
+    /* ignore */
+  }
+  try {
+    fs.unlinkSync(lock.lockPath);
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * Deeply inspect a repository checkout for a bug report, incident, feature
+ * request, or GitHub issue BEFORE bothering the owner.
+ *
+ * Outcomes:
+ *  - no_problem: already fixed on base branch, duplicate, or not a real issue
+ *                (suppressed from Inbox — no pending decision or push alert).
+ *  - needs_choice: 2-sentence plain-English summary + 1-3 concrete repair or
+ *                  implementation options for one-tap selection & auto-merge.
+ */
+export function runDeepAnalysis(
+  cfg,
+  target,
+  {
+    kind = "report",
+    incidentId = null,
+    issue = null,
+    title = "",
+    body = "",
+    unit = "",
+    requestType = "bug",
+    recentDecisions = [],
+    openPrs = [],
+  } = {},
+) {
+  const repo = target.upstream;
+  const tag = kind === "issue" && issue ? `analyze-issue-${issue.number}` : `analyze-report-${incidentId || Date.now()}`;
+  fs.mkdirSync(cfg.scratchRoot, { recursive: true });
+  const scratchDir = fs.mkdtempSync(path.join(cfg.scratchRoot, `${tag}-`));
+  try {
+    const { repoDir, baseRef } = cloneRepoAtBase(cfg, target, `autofix/analyze-tmp`, scratchDir);
     const gitAuthorName = cfg.botLogin || "autofix-bot";
     const gitAuthorEmail = `${gitAuthorName}@users.noreply.github.com`;
+
+    const existingLines = [];
+    if (Array.isArray(recentDecisions) && recentDecisions.length) {
+      existingLines.push(
+        "Recent/pending Inbox decisions (check for duplicates):",
+        ...recentDecisions.slice(0, 12).map((d) => `- [${d.status}] ${d.repo || ""}: ${d.title} — ${d.summary}`),
+      );
+    }
+    if (Array.isArray(openPrs) && openPrs.length) {
+      existingLines.push(
+        "Currently open pull requests on this repository:",
+        ...openPrs.slice(0, 12).map((p) => `- PR #${p.number}: ${p.title}`),
+      );
+    }
+
     const prompt = [
-      `Use the autofix-issue-fix skill to resolve GitHub issue #${num} in ${repo}.`,
-      `Issue title: ${issue.title}`,
-      `Issue body:\n${String(issue.body || "(empty)").slice(0, 4000)}`,
+      `Use the autofix-analyze skill to perform a deep, code-grounded analysis on repository ${repo} (base branch: ${baseRef}).`,
+      `Input kind: ${kind === "issue" ? `GitHub issue #${issue?.number}` : requestType === "feature" ? "Feature request" : "Incident / bug report"}`,
+      unit ? `Failing unit/component: ${unit}` : "",
+      `Title: ${String(title || issue?.title || "(untitled)").slice(0, 240)}`,
+      `Details:\n${String(body || issue?.body || "(empty)").slice(0, 6000)}`,
       target.custom_instructions ? `Repo instructions: ${target.custom_instructions}` : "",
-      note ? `Owner instruction: ${note}` : "",
-      `Base branch: ${baseRef}. Do NOT push; commit cleanly to branch ${branch}.`,
-      "Privacy rule: NEVER include personal names, private hostnames, company/customer names, internal ticket/board IDs, emails, phone numbers, private IPs, or secrets in code, comments, commit messages, PR title, or PR body.",
+      existingLines.length ? existingLines.join("\n") : "",
+      "Inspect the actual codebase files and recent git history (`git log -n 25 --oneline`). Do NOT guess from the report alone. Do NOT edit files or commit.",
+      "If this is already fixed on the current base branch, a duplicate of an open PR/decision, or not a real problem, return outcome='no_problem'.",
+      "Otherwise return outcome='needs_choice' with a crisp 2-sentence summary and 1 to 3 concrete repair/implementation options (with trade-offs and technical plans).",
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -913,29 +1072,225 @@ export function runIssueFix(cfg, target, issue, { note = "" } = {}) {
       bwrapBin: cfg.bwrapBin,
       sandbox: cfg.sandbox,
       sourceHermesHome: cfg.hermesHome,
-      scratchDir: path.join(scratchDir, "fix"),
+      scratchDir: path.join(scratchDir, "analyze"),
       repoDir,
       cargoTargetDir: cfg.cargoTargetDir,
       prompt,
-      skill: "autofix-issue-fix",
-      maxIterations: 35,
-      timeoutMs: cfg.timeoutMs,
+      skill: "autofix-analyze",
+      maxIterations: 25,
+      timeoutMs: Math.min(cfg.timeoutMs || 900_000, 900_000),
       gitAuthorName,
       gitAuthorEmail,
-      skillNames: ["autofix-issue-fix", "autofix-pr-fix"],
+      skillNames: ["autofix-analyze"],
     });
+
     const parsed = parseHermesJson(hr.stdout);
     const hermesFailed = Boolean(hr.error || (hr.status != null && hr.status !== 0));
-    const outcome = String(parsed?.outcome || (hermesFailed ? "error" : "cannot_fix"));
+    const outcome = String(parsed?.outcome || "").toLowerCase();
+
+    if (outcome === "no_problem" || outcome === "already_fixed" || outcome === "duplicate") {
+      const reason = cleanHermesText(
+        parsed?.reason || parsed?.summary || "Verified against the codebase: no action needed.",
+        "Verified against the codebase: no action needed.",
+      ).slice(0, 400);
+      writeResultFile(cfg, tag, {
+        kind: kind === "issue" ? "issue_analysis" : "report_analysis",
+        repo,
+        incident_id: incidentId || null,
+        issue_number: issue ? Number(issue.number) : null,
+        status: "no_problem",
+        title: String(parsed?.title || title || issue?.title || "").slice(0, 160),
+        summary: reason,
+        decision: null,
+      });
+      return { outcome: "no_problem", repo, incident_id: incidentId, issue_number: issue?.number || null, summary: reason };
+    }
+
+    const repairOptions = normalizeAnalysisOptions(parsed?.options);
+    if (outcome === "needs_choice" && repairOptions.length > 0) {
+      const cleanTitle = String(parsed?.title || title || issue?.title || "Analyzed issue").replace(/\s+/g, " ").trim().slice(0, 140);
+      const cleanSummary = cleanHermesText(parsed?.summary || "", "Analyzed against the codebase. Choose an option below to implement and auto-merge.").slice(0, 500);
+      const issueBody = String(parsed?.issue_body || cleanSummary).trim().slice(0, 12000);
+      const reqKind = parsed?.kind === "feature" || requestType === "feature" ? "feature" : "bug";
+      const buttonOptions = [
+        ...repairOptions.map((o) => ({
+          value: o.id,
+          label: o.label,
+          tone: o.recommended ? "primary" : "secondary",
+        })),
+        { value: "ignore", label: "Not a problem", tone: "secondary" },
+      ];
+      const refKey = kind === "issue" && issue ? `issue-options:${repo}#${issue.number}` : `report-options:${incidentId}`;
+      writeResultFile(cfg, tag, {
+        kind: kind === "issue" ? "issue_analysis" : "report_analysis",
+        repo,
+        incident_id: incidentId || null,
+        issue_number: issue ? Number(issue.number) : null,
+        status: "needs_choice",
+        title: cleanTitle,
+        summary: cleanSummary,
+        decision: {
+          kind: kind === "issue" ? "issue_options" : "report_options",
+          ref_key: refKey,
+          repo,
+          pr_number: issue ? Number(issue.number) : null,
+          incident_id: incidentId || null,
+          title: cleanTitle,
+          summary: cleanSummary,
+          options: buttonOptions,
+          payload: {
+            incident_id: incidentId || null,
+            issue_number: issue ? Number(issue.number) : null,
+            repo,
+            default_repo: repo,
+            html_url: issue?.html_url || "",
+            request_type: reqKind,
+            issue_title: cleanTitle,
+            issue_body: issueBody,
+            analysis_summary: cleanSummary,
+            repair_options: repairOptions,
+          },
+        },
+      });
+      return { outcome: "needs_choice", repo, incident_id: incidentId, issue_number: issue?.number || null, options: repairOptions.length };
+    }
+
+    // Fallback when Hermes errored or returned unparseable JSON: raise a clean fallback decision (no raw session_id).
+    const errReason = cleanHermesText(
+      parsed?.summary || hr.error || hr.stderr || hr.stdout,
+      hermesFailed ? `Analysis failed (exit ${hr.status ?? "?"})` : "Deep analysis did not return structured options.",
+    ).slice(0, 320);
+    const fallbackTitle = String(title || issue?.title || "Incoming report").replace(/\s+/g, " ").trim().slice(0, 140);
+    const refKey = kind === "issue" && issue ? `issue-options:${repo}#${issue.number}` : `report-options:${incidentId}`;
+    const fallbackOpt = {
+      id: "opt_1",
+      label: "Investigate, fix & auto-merge",
+      recommended: true,
+      description: "Let Hermes investigate the repository, open a PR with the fix, and merge it automatically once CI passes.",
+      plan: `Investigate and resolve: ${fallbackTitle}`,
+    };
+    writeResultFile(cfg, tag, {
+      kind: kind === "issue" ? "issue_analysis" : "report_analysis",
+      repo,
+      incident_id: incidentId || null,
+      issue_number: issue ? Number(issue.number) : null,
+      status: "error",
+      title: fallbackTitle,
+      summary: errReason,
+      decision: {
+        kind: kind === "issue" ? "issue_options" : "report_options",
+        ref_key: refKey,
+        repo,
+        pr_number: issue ? Number(issue.number) : null,
+        incident_id: incidentId || null,
+        title: fallbackTitle,
+        summary: `Automatic analysis could not finish (${errReason}). You can still run a fix & auto-merge or dismiss.`,
+        options: [
+          { value: "opt_1", label: fallbackOpt.label, tone: "primary" },
+          { value: "ignore", label: "Dismiss", tone: "secondary" },
+        ],
+        payload: {
+          incident_id: incidentId || null,
+          issue_number: issue ? Number(issue.number) : null,
+          repo,
+          default_repo: repo,
+          html_url: issue?.html_url || "",
+          request_type: requestType,
+          issue_title: fallbackTitle,
+          issue_body: String(body || issue?.body || "").slice(0, 6000),
+          analysis_summary: errReason,
+          repair_options: [fallbackOpt],
+        },
+      },
+    });
+    return { outcome: "error", repo, reason: errReason };
+  } finally {
+    safeRmSync(scratchDir);
+  }
+}
+
+/** Run sandboxed Hermes to fix a GitHub issue and open a PR referencing Fixes #N. */
+export function runIssueFix(cfg, target, issue, { note = "", chosenOption = null, autoMerge = false, incidentId = null } = {}) {
+  const repo = target.upstream;
+  const num = Number(issue.number);
+  const branch = `autofix/issue-${num}`;
+  fs.mkdirSync(cfg.scratchRoot, { recursive: true });
+  const scratchDir = fs.mkdtempSync(path.join(cfg.scratchRoot, `issue-${num}-`));
+  try {
+    const { repoDir, baseRef, baseSha } = cloneRepoAtBase(cfg, target, branch, scratchDir);
+    const gitAuthorName = cfg.botLogin || "autofix-bot";
+    const gitAuthorEmail = `${gitAuthorName}@users.noreply.github.com`;
+    const optionBlock = chosenOption
+      ? [
+          `Approved option chosen by the owner: ${chosenOption.label || chosenOption.id}`,
+          chosenOption.description ? `Summary: ${chosenOption.description}` : "",
+          chosenOption.plan ? `Implementation plan:\n${chosenOption.plan}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n")
+      : "";
+    const prompt = [
+      `Use the autofix-issue-fix skill to resolve GitHub issue #${num} in ${repo}.`,
+      `Issue title: ${issue.title}`,
+      `Issue body:\n${String(issue.body || "(empty)").slice(0, 5000)}`,
+      optionBlock,
+      target.custom_instructions ? `Repo instructions: ${target.custom_instructions}` : "",
+      note ? `Owner instruction: ${note}` : "",
+      `Base branch: ${baseRef}. Do NOT push; commit ALL changes cleanly on branch ${branch} before finishing (git status must be clean and HEAD must be ahead of ${baseSha.slice(0, 8)}).`,
+      "Privacy rule: NEVER include personal names, private hostnames, company/customer names, internal ticket/board IDs, emails, phone numbers, private IPs (use RFC 5737 192.0.2.x / 198.51.100.x / 203.0.113.x or 127.0.0.1 in tests/examples), or secrets in code, comments, commit messages, PR title, or PR body.",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const runFixHermes = (promptText, maxIter = 35) =>
+      runHermesSandboxed({
+        hermesBin: cfg.hermesBin,
+        bwrapBin: cfg.bwrapBin,
+        sandbox: cfg.sandbox,
+        sourceHermesHome: cfg.hermesHome,
+        scratchDir: path.join(scratchDir, "fix"),
+        repoDir,
+        cargoTargetDir: cfg.cargoTargetDir,
+        prompt: promptText,
+        skill: "autofix-issue-fix",
+        maxIterations: maxIter,
+        timeoutMs: cfg.timeoutMs,
+        gitAuthorName,
+        gitAuthorEmail,
+        skillNames: ["autofix-issue-fix", "autofix-pr-fix"],
+      });
+
+    let hr = runFixHermes(prompt, 35);
+    let parsed = parseHermesJson(hr.stdout);
+    let hermesFailed = Boolean(hr.error || (hr.status != null && hr.status !== 0));
+    let outcome = String(parsed?.outcome || (hermesFailed ? "error" : "cannot_fix"));
+
+    // Recovery 1: Hermes edited files and reported fixed, but forgot to git commit.
+    if (outcome === "fixed") {
+      const curSha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, encoding: "utf8" }).stdout.trim();
+      const dirty = spawnSync("git", ["status", "--porcelain"], { cwd: repoDir, encoding: "utf8" }).stdout.trim();
+      if (curSha === baseSha && dirty) {
+        log(`issue #${num}: Hermes left uncommitted changes; running commit recovery turn`);
+        const retryHr = runFixHermes(
+          `You edited files for issue #${num} on branch ${branch} in ${repo} but did not commit them (git status is dirty and HEAD is still at base). Stage your verified changes, create a clean commit matching repo rules (AGENTS.md / tools/ci/commits.sh), do NOT push, and return the JSON result.`,
+          10,
+        );
+        const retryParsed = parseHermesJson(retryHr.stdout);
+        if (retryParsed) parsed = retryParsed;
+        hr = retryHr;
+        outcome = String(parsed?.outcome || outcome);
+      }
+    }
 
     if (outcome === "needs_decision" && parsed?.decision) {
       writeResultFile(cfg, `issue-fix-${num}`, {
         kind: "issue_fix",
         repo,
         issue_number: num,
+        incident_id: incidentId || null,
         title: issue.title,
         status: "needs_decision",
-        summary: String(parsed.summary || "Needs human decision"),
+        summary: cleanHermesText(parsed.summary, "Needs human decision"),
         decision: {
           kind: "issue_decision",
           ref_key: `issue-decision:${repo}#${num}`,
@@ -949,13 +1304,25 @@ export function runIssueFix(cfg, target, issue, { note = "" } = {}) {
     }
 
     if (outcome === "fixed") {
-      const push = callPrPush(cfg, { mode: "new_branch", repo, branch, base_sha: baseSha, repo_dir: repoDir });
+      let push = callPrPush(cfg, { mode: "new_branch", repo, branch, base_sha: baseSha, repo_dir: repoDir });
+      // Recovery 2: Redaction gate blocked push — give Hermes one chance to remove the masked hit category.
+      if (!push.ok && Array.isArray(push.hits) && push.hits.length) {
+        log(`issue #${num}: push blocked by redaction gate (${push.hits.join(", ")}); running cleanup turn`);
+        const cleanHr = runFixHermes(
+          `Your commit on branch ${branch} was blocked by the outbound redaction gate for: ${push.hits.join(", ")}. Remove any real/private/CGNAT IPv4 addresses (use 127.0.0.1 or RFC 5737 192.0.2.x / 198.51.100.x / 203.0.113.x instead), private hostnames, emails, or personal names from the diff and commit message, re-run verification checks, amend your commit, and return the JSON result.`,
+          12,
+        );
+        const cleanParsed = parseHermesJson(cleanHr.stdout);
+        if (cleanParsed) parsed = cleanParsed;
+        push = callPrPush(cfg, { mode: "new_branch", repo, branch, base_sha: baseSha, repo_dir: repoDir });
+      }
       if (!push.ok) {
         const msg = `Verified fix locally for #${num}, but push failed: ${push.reason || push.error || "refused"}`;
-        writeResultFile(cfg, `issue-fix-${num}`, { kind: "issue_fix", repo, issue_number: num, title: issue.title, status: "error", summary: msg });
+        writeResultFile(cfg, `issue-fix-${num}`, { kind: "issue_fix", repo, issue_number: num, incident_id: incidentId || null, title: issue.title, status: "error", summary: msg });
         return { outcome: "push_failed", reason: msg };
       }
-      const prBody = `${parsed?.pr_body || parsed?.summary || ""}\n\nFixes #${num}`.trim();
+      const autoLine = autoMerge ? `\n\n${AUTO_MERGE_MARKER}\n_Approved via Inbox: will auto-merge once all CI checks pass._` : "";
+      const prBody = `${parsed?.pr_body || parsed?.summary || ""}\n\nFixes #${num}${autoLine}`.trim();
       const pr = openBotPr(cfg, target, {
         branch,
         baseRef,
@@ -964,19 +1331,24 @@ export function runIssueFix(cfg, target, issue, { note = "" } = {}) {
         marker: ISSUE_FIX_MARKER,
       });
       if (!pr.ok) {
-        writeResultFile(cfg, `issue-fix-${num}`, { kind: "issue_fix", repo, issue_number: num, title: issue.title, status: "error", summary: `Pushed ${branch}, but opening PR failed: ${pr.reason}` });
+        writeResultFile(cfg, `issue-fix-${num}`, { kind: "issue_fix", repo, issue_number: num, incident_id: incidentId || null, title: issue.title, status: "error", summary: `Pushed ${branch}, but opening PR failed: ${pr.reason}` });
         return { outcome: "pr_failed", reason: pr.reason };
       }
       writeResultFile(cfg, `issue-fix-${num}`, {
         kind: "issue_fix",
         repo,
         issue_number: num,
+        incident_id: incidentId || null,
         title: issue.title,
         status: "pr_opened",
         pr_number: pr.number,
         pr_url: pr.url,
-        summary: `Opened PR #${pr.number} for issue #${num}.`,
-        notify: { title: `PR #${pr.number} ready for ${repo}#${num}`, body: String(parsed?.summary || issue.title).slice(0, 180), url: "/admin/prs" },
+        summary: `Opened PR #${pr.number} for issue #${num}${autoMerge ? " (auto-merge enabled)" : ""}.`,
+        notify: {
+          title: `PR #${pr.number} ready for ${repo}#${num}`,
+          body: cleanHermesText(parsed?.summary, issue.title).slice(0, 180),
+          url: "/admin/prs",
+        },
       });
       return { outcome: "pr_opened", repo, issue_number: num, pr_number: pr.number };
     }
@@ -985,9 +1357,10 @@ export function runIssueFix(cfg, target, issue, { note = "" } = {}) {
       kind: "issue_fix",
       repo,
       issue_number: num,
+      incident_id: incidentId || null,
       title: issue.title,
       status: outcome === "error" ? "error" : "open",
-      summary: String(parsed?.summary || hr.stderr || hr.error || "Could not automatically fix issue").slice(0, 400),
+      summary: cleanHermesText(parsed?.summary || hr.stderr || hr.error, "Could not automatically fix issue").slice(0, 400),
     });
     return { outcome, repo, issue_number: num };
   } finally {
@@ -1111,6 +1484,117 @@ export function runWatcher(cfg, target, watcher) {
   }
 }
 
+function markIssueHandled(cfg, repo, issueNumber, meta = {}) {
+  try {
+    const slug = String(repo).replace(/[^A-Za-z0-9_-]/g, "_");
+    const file = path.join(cfg.stateDir, `issue-${slug}-${issueNumber}.json`);
+    fs.mkdirSync(cfg.stateDir, { recursive: true });
+    atomicWriteJson(file, { handled_at: new Date().toISOString(), ...meta }, 0o640);
+  } catch {
+    /* best effort */
+  }
+}
+
+function createCensoredGithubIssue(cfg, target, { rawTitle, rawBody }) {
+  const censored = censorForPublicGithub(cfg, {
+    kind: "issue",
+    repo: target.upstream,
+    title: rawTitle,
+    body: rawBody,
+  });
+  if (!censored.ok) {
+    const reason = `Refused to open GitHub issue on ${target.upstream}: personal data censorship failed (${censored.reason})`;
+    log(reason);
+    writeResultFile(cfg, "issue-censor-blocked", {
+      kind: "issue_fix",
+      repo: target.upstream,
+      issue_number: 0,
+      title: "Blocked by personal data censor",
+      status: "error",
+      summary: reason,
+      notify: {
+        title: `Blocked GitHub issue on ${target.upstream}`,
+        body: `Personal data censor failed closed (${censored.reason}). Nothing was posted to GitHub.`,
+        url: "/admin/inbox",
+      },
+    });
+    throw new Error(reason);
+  }
+  const issueRes = callPrApi(cfg, {
+    method: "POST",
+    path: `/repos/${target.upstream}/issues`,
+    body: {
+      title: censored.title.slice(0, 240),
+      body: censored.body,
+    },
+  });
+  if (!issueRes.ok || issueRes.status < 200 || issueRes.status >= 300 || !issueRes.data?.number) {
+    throw new Error(`failed to create GitHub issue (${issueRes.reason || issueRes.error || `HTTP ${issueRes.status}`})`);
+  }
+  return issueRes.data;
+}
+
+/** Attempt a clean git rebase of an out-of-date bot PR branch onto origin/<baseRef>. */
+function tryRebaseBotPr(cfg, target, pr) {
+  const headRef = String(pr.head?.ref || "");
+  if (!/^(autofix|fix)\//.test(headRef)) return { ok: false, reason: "not_bot_branch" };
+  fs.mkdirSync(cfg.scratchRoot, { recursive: true });
+  const scratchDir = fs.mkdtempSync(path.join(cfg.scratchRoot, `rebase-${pr.number}-`));
+  try {
+    const checkout = clonePrCheckout(cfg, target, pr, scratchDir);
+    const gitAuthorName = cfg.botLogin || "autofix-bot";
+    const gitAuthorEmail = `${gitAuthorName}@users.noreply.github.com`;
+    const env = {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_COMMITTER_NAME: gitAuthorName,
+      GIT_COMMITTER_EMAIL: gitAuthorEmail,
+    };
+    const rb = spawnSync("git", ["-c", "commit.gpgsign=false", "rebase", `origin/${checkout.baseRef}`], {
+      cwd: checkout.repoDir,
+      encoding: "utf8",
+      timeout: 60_000,
+      env,
+    });
+    if (rb.status !== 0) {
+      spawnSync("git", ["rebase", "--abort"], { cwd: checkout.repoDir, stdio: "ignore", env });
+      return { ok: false, reason: "rebase_conflict" };
+    }
+    const newSha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: checkout.repoDir, encoding: "utf8", env }).stdout.trim();
+    if (!newSha || newSha === checkout.headSha) return { ok: false, reason: "unchanged" };
+    const push = callPrPush(cfg, {
+      repo: target.upstream,
+      pr_number: Number(pr.number),
+      expected_head_sha: checkout.headSha,
+      repo_dir: checkout.repoDir,
+      approved: true,
+    });
+    return push.ok ? { ok: true, pushed_sha: push.pushed_sha } : { ok: false, reason: push.reason || "push_failed" };
+  } finally {
+    safeRmSync(scratchDir);
+  }
+}
+
+function shouldWriteSyncSnapshot(cfg, key, payload, force = false) {
+  if (force) return true;
+  const cacheFile = path.join(cfg.stateDir, "sync-cache.json");
+  const cache = readJsonFile(cacheFile, {});
+  const digest = crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+  const prev = cache[key];
+  const ageMs = prev?.at ? Date.now() - Date.parse(prev.at) : Infinity;
+  if (prev?.digest === digest && Number.isFinite(ageMs) && ageMs < 30 * 60_000) {
+    return false;
+  }
+  cache[key] = { digest, at: new Date().toISOString() };
+  try {
+    fs.mkdirSync(cfg.stateDir, { recursive: true });
+    atomicWriteJson(cacheFile, cache, 0o640);
+  } catch {
+    /* best effort */
+  }
+  return true;
+}
+
 /** Drain manual/decision-triggered jobs from <dataDir>/queue/pr-assist/. */
 function drainManualJobs(cfg) {
   let names = [];
@@ -1143,55 +1627,82 @@ function drainManualJobs(cfg) {
     }
     try {
       if (job.action === "sync") {
-        results.push({ action: "sync", ok: true });
+        results.push({ action: "sync", ok: true, force_sync: true });
       } else if (job.action === "run_watcher") {
         const w = watchers.find((x) => Number(x.id) === Number(job.watcher_id));
         if (!w) throw new Error(`watcher #${job.watcher_id} not found`);
         const target = findTarget(cfg.targets, w.repo_slug);
         if (!target) throw new Error(`repo ${w.repo_slug} not configured`);
         results.push({ action: "run_watcher", ...runWatcher(cfg, target, w) });
+      } else if (job.action === "analyze_report") {
+        const p = job.payload || {};
+        const target = pickTargetForReport(cfg.targets, job.repo || p.default_repo, `${p.unit || ""}\n${p.title || ""}\n${p.report_body || ""}`);
+        if (!target) throw new Error(`no configured repository to analyze report #${p.incident_id || "?"}`);
+        const prList = callPrApi(cfg, { method: "GET", path: `/repos/${target.upstream}/pulls?state=open&per_page=20` });
+        const openPrs = prList.ok && Array.isArray(prList.data) ? prList.data.map((x) => ({ number: x.number, title: x.title })) : [];
+        const out = runDeepAnalysis(cfg, target, {
+          kind: "report",
+          incidentId: p.incident_id || null,
+          title: p.title || "",
+          body: p.report_body || "",
+          unit: p.unit || "",
+          requestType: p.request_type || "bug",
+          recentDecisions: Array.isArray(p.recent_decisions) ? p.recent_decisions : [],
+          openPrs,
+        });
+        results.push({ action: "analyze_report", ...out });
+      } else if (job.action === "analyze_issue") {
+        const target = findTarget(cfg.targets, job.repo);
+        if (!target) throw new Error(`repo ${job.repo} not configured`);
+        const issRes = callPrApi(cfg, { method: "GET", path: `/repos/${target.upstream}/issues?state=open&per_page=50` });
+        const found = Array.isArray(issRes.data) ? issRes.data.find((x) => Number(x.number) === Number(job.issue_number)) : null;
+        if (!found) throw new Error(`issue #${job.issue_number} not found or closed`);
+        markIssueHandled(cfg, target.upstream, found.number, { stage: "analyzed" });
+        const prList = callPrApi(cfg, { method: "GET", path: `/repos/${target.upstream}/pulls?state=open&per_page=20` });
+        const openPrs = prList.ok && Array.isArray(prList.data) ? prList.data.map((x) => ({ number: x.number, title: x.title })) : [];
+        const out = runDeepAnalysis(cfg, target, {
+          kind: "issue",
+          issue: found,
+          title: found.title || "",
+          body: found.body || "",
+          recentDecisions: Array.isArray(job.payload?.recent_decisions) ? job.payload.recent_decisions : [],
+          openPrs,
+        });
+        results.push({ action: "analyze_issue", ...out });
+      } else if (job.action === "implement_option") {
+        const p = job.payload || {};
+        const target = findTarget(cfg.targets, job.repo || p.repo);
+        if (!target) throw new Error(`repo ${job.repo || p.repo} not configured`);
+        const chosenOption = p.chosen_option || null;
+        const autoMerge = p.auto_merge !== false;
+        let issueObj = null;
+        if (job.issue_number || p.issue_number) {
+          const num = Number(job.issue_number || p.issue_number);
+          const issRes = callPrApi(cfg, { method: "GET", path: `/repos/${target.upstream}/issues?state=open&per_page=50` });
+          issueObj = Array.isArray(issRes.data) ? issRes.data.find((x) => Number(x.number) === num) : null;
+          if (!issueObj) throw new Error(`issue #${num} not found or closed`);
+        } else {
+          const rawTitle = String(p.issue_title || "Analyzed issue").slice(0, 240);
+          const rawBody = String(p.issue_body || p.analysis_summary || "Reported via Autofix.");
+          issueObj = createCensoredGithubIssue(cfg, target, { rawTitle, rawBody });
+        }
+        markIssueHandled(cfg, target.upstream, issueObj.number, { stage: "implementing", choice: job.choice || chosenOption?.id || "" });
+        const out = runIssueFix(cfg, target, issueObj, {
+          note: job.note || "",
+          chosenOption,
+          autoMerge,
+          incidentId: p.incident_id || null,
+        });
+        results.push({ action: "implement_option", ...out });
       } else if (job.action === "create_issue_and_fix") {
         const target = findTarget(cfg.targets, job.repo);
         if (!target) throw new Error(`repo ${job.repo} not configured`);
         const p = job.payload || {};
         const rawTitle = String(p.issue_title || "Anonymized incident report").slice(0, 240);
         const rawBody = String(p.issue_body || "Reported via Autofix.");
-        const censored = censorForPublicGithub(cfg, {
-          kind: "issue",
-          repo: target.upstream,
-          title: rawTitle,
-          body: rawBody,
-        });
-        if (!censored.ok) {
-          const reason = `Refused to open GitHub issue on ${target.upstream}: personal data censorship failed (${censored.reason})`;
-          log(reason);
-          writeResultFile(cfg, "issue-censor-blocked", {
-            kind: "issue_fix",
-            repo: target.upstream,
-            issue_number: 0,
-            title: "Blocked by personal data censor",
-            status: "error",
-            summary: reason,
-            notify: {
-              title: `Blocked GitHub issue on ${target.upstream}`,
-              body: `Personal data censor failed closed (${censored.reason}). Nothing was posted to GitHub.`,
-              url: "/admin/inbox",
-            },
-          });
-          throw new Error(reason);
-        }
-        const issueRes = callPrApi(cfg, {
-          method: "POST",
-          path: `/repos/${target.upstream}/issues`,
-          body: {
-            title: censored.title.slice(0, 240),
-            body: censored.body,
-          },
-        });
-        if (!issueRes.ok || issueRes.status < 200 || issueRes.status >= 300 || !issueRes.data?.number) {
-          throw new Error(`failed to create GitHub issue (${issueRes.reason || issueRes.error || `HTTP ${issueRes.status}`})`);
-        }
-        const out = runIssueFix(cfg, target, issueRes.data, { note: job.note || "" });
+        const issueData = createCensoredGithubIssue(cfg, target, { rawTitle, rawBody });
+        markIssueHandled(cfg, target.upstream, issueData.number, { stage: "implementing" });
+        const out = runIssueFix(cfg, target, issueData, { note: job.note || "", autoMerge: true, incidentId: p.incident_id || null });
         results.push({ action: "create_issue_and_fix", ...out });
       } else if (job.action === "fix_issue") {
         const target = findTarget(cfg.targets, job.repo);
@@ -1199,7 +1710,9 @@ function drainManualJobs(cfg) {
         const issRes = callPrApi(cfg, { method: "GET", path: `/repos/${target.upstream}/issues?state=open&per_page=50` });
         const found = Array.isArray(issRes.data) ? issRes.data.find((x) => Number(x.number) === Number(job.issue_number)) : null;
         if (!found) throw new Error(`issue #${job.issue_number} not found or closed`);
-        results.push({ action: "fix_issue", ...runIssueFix(cfg, target, found, { note: job.note || "" }) });
+        markIssueHandled(cfg, target.upstream, found.number, { stage: "implementing" });
+        const out = runIssueFix(cfg, target, found, { note: job.note || "", autoMerge: Boolean(job.payload?.auto_merge) });
+        results.push({ action: "fix_issue", ...out });
       } else if (job.action === "merge_pr") {
         const target = findTarget(cfg.targets, job.repo);
         if (!target) throw new Error(`repo ${job.repo} not configured`);
@@ -1262,255 +1775,295 @@ export function runPrAssist(cfg = prAssistConfig()) {
   if (!cfg.enabled) return { skipped: "disabled" };
   if (!cfg.targets.length) return { skipped: "no_targets" };
 
-  const manualResults = drainManualJobs(cfg);
-  const summary = [];
-  let lastTokenError = null;
-  const syncErrors = [];
+  const lock = tryPrAssistLock(cfg);
+  if (!lock) return { skipped: "locked", manual: [], prs: [] };
 
-  for (const target of cfg.targets) {
-    if (target.enabled === false) continue;
-    const listRes = callPrApi(cfg, {
-      method: "GET",
-      path: `/repos/${target.upstream}/pulls?state=open&per_page=30`,
-    });
-    if (listRes.token_error) lastTokenError = listRes.token_error;
-    if (!listRes.ok || listRes.status !== 200 || !Array.isArray(listRes.data)) {
-      const errMsg = listRes.reason || listRes.error || `HTTP ${listRes.status}`;
-      log(`skip ${target.upstream}: failed to list open PRs (${errMsg})`);
-      syncErrors.push(`${target.upstream}: ${errMsg}`);
-      summary.push({ repo: target.upstream, error: errMsg });
-      continue;
-    }
+  try {
+    const manualResults = drainManualJobs(cfg);
+    const forceSync = manualResults.some((r) => r.force_sync);
+    const summary = [];
+    let lastTokenError = null;
+    const syncErrors = [];
 
-    const syncedPrs = [];
-    const decisions = [];
-
-    for (const pr of listRes.data) {
-      const headSha = String(pr.head?.sha || "");
-      const authorLogin = String(pr.user?.login || "");
-      const authorId = pr.user?.id != null ? Number(pr.user.id) : null;
-      const trust = checkAuthorTrust(cfg, target, authorLogin, authorId);
-
-      const ckRes = /^[0-9a-f]{40}$/.test(headSha)
-        ? callPrApi(cfg, { method: "GET", path: `/repos/${target.upstream}/commits/${headSha}/check-runs?per_page=50` })
-        : { ok: false };
-      const checksSummary = summarizeChecks(ckRes.ok ? ckRes.data?.check_runs : []);
-
-      syncedPrs.push({
-        repo: target.upstream,
-        number: Number(pr.number),
-        title: String(pr.title || ""),
-        body: String(pr.body || "").slice(0, 8000),
-        author_login: authorLogin,
-        author_id: authorId,
-        state: String(pr.state || "open"),
-        draft: Boolean(pr.draft),
-        trusted: trust.trusted,
-        head_sha: headSha,
-        head_ref: String(pr.head?.ref || ""),
-        head_repo: pr.head?.repo?.full_name || null,
-        head_clone_url: pr.head?.repo?.clone_url || null,
-        base_ref: String(pr.base?.ref || target.baseRef || ""),
-        maintainer_can_modify: Boolean(pr.maintainer_can_modify),
-        html_url: pr.html_url || null,
-        labels: (pr.labels || []).map((l) => String(l.name || "")),
-        checks_status: checksSummary.status,
-        checks: checksSummary.checks,
-        updated_at: pr.updated_at || new Date().toISOString(),
+    for (const target of cfg.targets) {
+      if (target.enabled === false) continue;
+      const listRes = callPrApi(cfg, {
+        method: "GET",
+        path: `/repos/${target.upstream}/pulls?state=open&per_page=30`,
       });
-
-      if (!trust.trusted) {
-        const isMismatch = trust.reason.startsWith("id_mismatch");
-        decisions.push({
-          kind: isMismatch ? "pr_author_id_mismatch" : "pr_untrusted_run",
-          ref_key: `pr-untrusted:${target.upstream}#${pr.number}:${headSha}`,
-          repo: target.upstream,
-          pr_number: Number(pr.number),
-          title: isMismatch
-            ? `Author ID mismatch on ${target.upstream}#${pr.number}`
-            : `Approve AI review & autofix for ${target.upstream}#${pr.number}?`,
-          summary: isMismatch
-            ? `@${authorLogin} (${trust.reason}). Refused automatic execution.`
-            : `PR "${pr.title}" by @${authorLogin} is not on your trusted authors whitelist. No code was executed.`,
-          options: isMismatch
-            ? [{ value: "ignore", label: "Ignore", tone: "secondary" }]
-            : [
-                { value: "trust_and_run", label: `Trust @${authorLogin} & run`, tone: "primary" },
-                { value: "run_once", label: "Run once", tone: "secondary" },
-                { value: "ignore", label: "Ignore", tone: "secondary" },
-              ],
-          payload: {
-            repo: target.upstream,
-            pr_number: Number(pr.number),
-            head_sha: headSha,
-            author_login: authorLogin,
-            author_id: authorId,
-            html_url: pr.html_url || "",
-          },
-        });
-        summary.push({ repo: target.upstream, pr_number: pr.number, outcome: "untrusted_blocked", reason: trust.reason });
+      if (listRes.token_error) lastTokenError = listRes.token_error;
+      if (!listRes.ok || listRes.status !== 200 || !Array.isArray(listRes.data)) {
+        const errMsg = listRes.reason || listRes.error || `HTTP ${listRes.status}`;
+        log(`skip ${target.upstream}: failed to list open PRs (${errMsg})`);
+        syncErrors.push(`${target.upstream}: ${errMsg}`);
+        summary.push({ repo: target.upstream, error: errMsg });
         continue;
       }
 
-      // Guarded auto-merge: bot-created watcher PRs (or human PRs if explicitly opted in)
-      // merge automatically once all CI checks pass (>0 checks) and PR is not draft.
-      const isWatcherPr = String(pr.body || "").includes(WATCHER_MARKER);
-      const canAutoMerge =
-        !pr.draft &&
-        checksSummary.status === "success" &&
-        checksSummary.checks.length > 0 &&
-        ((isWatcherPr && target.auto_merge_bot) || (!isWatcherPr && target.auto_merge_human && trust.trusted));
-      if (canAutoMerge) {
-        const mRes = callPrApi(cfg, {
-          method: "PUT",
-          path: `/repos/${target.upstream}/pulls/${pr.number}/merge`,
-          body: { sha: headSha, merge_method: target.auto_merge_method || "rebase" },
+      const syncedPrs = [];
+      const decisions = [];
+
+      for (const pr of listRes.data) {
+        const headSha = String(pr.head?.sha || "");
+        const authorLogin = String(pr.user?.login || "");
+        const authorId = pr.user?.id != null ? Number(pr.user.id) : null;
+        const trust = checkAuthorTrust(cfg, target, authorLogin, authorId);
+
+        const ckRes = /^[0-9a-f]{40}$/.test(headSha)
+          ? callPrApi(cfg, { method: "GET", path: `/repos/${target.upstream}/commits/${headSha}/check-runs?per_page=50` })
+          : { ok: false };
+        const checksSummary = summarizeChecks(ckRes.ok ? ckRes.data?.check_runs : []);
+
+        syncedPrs.push({
+          repo: target.upstream,
+          number: Number(pr.number),
+          title: String(pr.title || ""),
+          body: String(pr.body || "").slice(0, 8000),
+          author_login: authorLogin,
+          author_id: authorId,
+          state: String(pr.state || "open"),
+          draft: Boolean(pr.draft),
+          trusted: trust.trusted,
+          head_sha: headSha,
+          head_ref: String(pr.head?.ref || ""),
+          head_repo: pr.head?.repo?.full_name || null,
+          head_clone_url: pr.head?.repo?.clone_url || null,
+          base_ref: String(pr.base?.ref || target.baseRef || ""),
+          maintainer_can_modify: Boolean(pr.maintainer_can_modify),
+          html_url: pr.html_url || null,
+          labels: (pr.labels || []).map((l) => String(l.name || "")),
+          checks_status: checksSummary.status,
+          checks: checksSummary.checks,
+          updated_at: pr.updated_at || new Date().toISOString(),
         });
-        if (mRes.ok && mRes.status >= 200 && mRes.status < 300) {
-          log(`auto-merged ${target.upstream}#${pr.number}`);
-          writeResultFile(cfg, `pr-automerge-${pr.number}`, {
-            kind: "pr_assist",
+
+        if (!trust.trusted) {
+          const isMismatch = trust.reason.startsWith("id_mismatch");
+          decisions.push({
+            kind: isMismatch ? "pr_author_id_mismatch" : "pr_untrusted_run",
+            ref_key: `pr-untrusted:${target.upstream}#${pr.number}:${headSha}`,
             repo: target.upstream,
             pr_number: Number(pr.number),
-            head_sha: headSha,
-            autofix_status: "pushed",
-            autofix_summary: `Auto-merged (${target.auto_merge_method || "rebase"}) after all ${checksSummary.checks.length} CI check(s) passed.`,
-            notify: {
-              title: `Auto-merged ${target.upstream}#${pr.number}`,
-              body: `${pr.title} (all CI checks passed)`,
-              url: "/admin/prs",
+            title: isMismatch
+              ? `Author ID mismatch on ${target.upstream}#${pr.number}`
+              : `Approve AI review & autofix for ${target.upstream}#${pr.number}?`,
+            summary: isMismatch
+              ? `@${authorLogin} (${trust.reason}). Refused automatic execution.`
+              : `PR "${pr.title}" by @${authorLogin} is not on your trusted authors whitelist. No code was executed.`,
+            options: isMismatch
+              ? [{ value: "ignore", label: "Ignore", tone: "secondary" }]
+              : [
+                  { value: "trust_and_run", label: `Trust @${authorLogin} & run`, tone: "primary" },
+                  { value: "run_once", label: "Run once", tone: "secondary" },
+                  { value: "ignore", label: "Ignore", tone: "secondary" },
+                ],
+            payload: {
+              repo: target.upstream,
+              pr_number: Number(pr.number),
+              head_sha: headSha,
+              author_login: authorLogin,
+              author_id: authorId,
+              html_url: pr.html_url || "",
             },
           });
-          summary.push({ repo: target.upstream, pr_number: pr.number, outcome: "auto_merged" });
+          summary.push({ repo: target.upstream, pr_number: pr.number, outcome: "untrusted_blocked", reason: trust.reason });
           continue;
         }
-      }
 
-      // Trusted author: run checks + autofix + AI review inside sandbox (respecting per-repo toggles)
-      if (target.pr_review === false && target.pr_autofix === false) {
-        summary.push({ repo: target.upstream, pr_number: pr.number, outcome: "repo_toggles_off" });
-        continue;
-      }
-      try {
-        const repoCfg = { ...cfg, reviewOn: cfg.reviewOn && target.pr_review !== false, autofixOn: cfg.autofixOn && target.pr_autofix !== false };
-        const out = assistSinglePr(repoCfg, target, pr, checksSummary, { mode: "auto", approved: false });
-        summary.push(out);
-      } catch (err) {
-        log(`assist failed on ${target.upstream}#${pr.number}: ${err.message || err}`);
-        summary.push({ repo: target.upstream, pr_number: pr.number, error: err.message || String(err) });
-      }
-    }
-
-    writeResultFile(cfg, `pr-sync-${target.upstream.replace(/[^A-Za-z0-9_-]/g, "_")}`, {
-      kind: "pr_sync",
-      repo: target.upstream,
-      full_sync: true,
-      pull_requests: syncedPrs,
-      decisions,
-    });
-
-    // ---- Sync open GitHub Issues (when issue_autopilot enabled) ----
-    if (target.issue_autopilot !== false) {
-      const issList = callPrApi(cfg, { method: "GET", path: `/repos/${target.upstream}/issues?state=open&per_page=30` });
-      if (issList.token_error) lastTokenError = issList.token_error;
-      if (issList.ok && issList.status === 200 && Array.isArray(issList.data)) {
-        const syncedIssues = [];
-        const issueDecisions = [];
-        for (const iss of issList.data) {
-          if (iss.pull_request) continue; // GitHub /issues returns PRs too
-          const authorLogin = String(iss.user?.login || "");
-          const authorId = iss.user?.id != null ? Number(iss.user.id) : null;
-          const trust = checkAuthorTrust(cfg, target, authorLogin, authorId);
-          syncedIssues.push({
-            repo: target.upstream,
-            number: Number(iss.number),
-            title: String(iss.title || ""),
-            body: String(iss.body || "").slice(0, 6000),
-            author_login: authorLogin,
-            author_id: authorId,
-            state: String(iss.state || "open"),
-            trusted: trust.trusted,
-            html_url: iss.html_url || null,
-            labels: (iss.labels || []).map((l) => String(l.name || "")),
-            updated_at: iss.updated_at || new Date().toISOString(),
+        // Guarded auto-merge:
+        //  1. PRs created from an Inbox option the owner explicitly chose (AUTO_MERGE_MARKER)
+        //  2. Bot-created watcher/issue PRs when auto_merge_bot is enabled on the repo
+        //  3. Trusted human PRs when auto_merge_human is enabled on the repo
+        // Merges automatically once all CI checks pass (>0 checks) and PR is not draft.
+        const prBodyStr = String(pr.body || "");
+        const isAutoMergeApproved = prBodyStr.includes(AUTO_MERGE_MARKER);
+        const isBotPr = prBodyStr.includes(WATCHER_MARKER) || prBodyStr.includes(ISSUE_FIX_MARKER);
+        const canAutoMerge =
+          !pr.draft &&
+          checksSummary.status === "success" &&
+          checksSummary.checks.length > 0 &&
+          (isAutoMergeApproved || (isBotPr && target.auto_merge_bot) || (!isBotPr && target.auto_merge_human && trust.trusted));
+        if (canAutoMerge) {
+          const mRes = callPrApi(cfg, {
+            method: "PUT",
+            path: `/repos/${target.upstream}/pulls/${pr.number}/merge`,
+            body: { sha: headSha, merge_method: target.auto_merge_method || "rebase" },
           });
-          if (!trust.trusted) {
-            issueDecisions.push({
-              kind: "issue_untrusted_run",
-              ref_key: `issue-untrusted:${target.upstream}#${iss.number}`,
+          if (mRes.ok && mRes.status >= 200 && mRes.status < 300) {
+            log(`auto-merged ${target.upstream}#${pr.number}`);
+            writeResultFile(cfg, `pr-automerge-${pr.number}`, {
+              kind: "pr_assist",
               repo: target.upstream,
-              issue_number: Number(iss.number),
-              title: `Investigate & fix ${target.upstream}#${iss.number}?`,
-              summary: `Issue "${iss.title}" by @${authorLogin} is from a first-time author. Approve to open a fix PR.`,
-              options: [
-                { value: "trust_and_fix_issue", label: `Trust @${authorLogin} & fix`, tone: "primary" },
-                { value: "fix_issue_once", label: "Fix once", tone: "secondary" },
-                { value: "ignore", label: "Ignore", tone: "secondary" },
-              ],
-              payload: {
-                repo: target.upstream,
-                issue_number: Number(iss.number),
-                author_login: authorLogin,
-                author_id: authorId,
-                html_url: iss.html_url || "",
+              pr_number: Number(pr.number),
+              head_sha: headSha,
+              autofix_status: "pushed",
+              autofix_summary: `Auto-merged (${target.auto_merge_method || "rebase"}) after all ${checksSummary.checks.length} CI check(s) passed.`,
+              notify: {
+                title: `Auto-merged ${target.upstream}#${pr.number}`,
+                body: `${pr.title} (all CI checks passed)`,
+                url: "/admin/prs",
               },
             });
-          } else {
-            const issStateFile = path.join(cfg.stateDir, `issue-${target.upstream.replace(/[^A-Za-z0-9_-]/g, "_")}-${iss.number}.json`);
-            if (!fs.existsSync(issStateFile)) {
-              try {
-                fs.mkdirSync(cfg.stateDir, { recursive: true });
-                atomicWriteJson(issStateFile, { attempted_at: new Date().toISOString() }, 0o640);
-                runIssueFix(cfg, target, iss);
-              } catch (err) {
-                log(`issue fix failed on ${target.upstream}#${iss.number}: ${err.message || err}`);
+            summary.push({ repo: target.upstream, pr_number: pr.number, outcome: "auto_merged" });
+            continue;
+          }
+          // If GitHub refuses rebase-merge because base moved (405/409), rebase bot branch cleanly once per headSha.
+          if ((mRes.status === 405 || mRes.status === 409) && (isAutoMergeApproved || isBotPr)) {
+            const st = readPrState(cfg, target.upstream, pr.number);
+            if (st.last_rebase_attempt_sha !== headSha) {
+              st.last_rebase_attempt_sha = headSha;
+              writePrState(cfg, target.upstream, pr.number, st);
+              const rb = tryRebaseBotPr(cfg, target, pr);
+              if (rb.ok) {
+                log(`rebased ${target.upstream}#${pr.number} onto ${pr.base?.ref || target.baseRef} (${rb.pushed_sha.slice(0, 7)})`);
+                summary.push({ repo: target.upstream, pr_number: pr.number, outcome: "rebased_for_merge" });
+                continue;
               }
+              log(`auto-merge rebase skipped on ${target.upstream}#${pr.number}: ${rb.reason}`);
             }
           }
         }
-        writeResultFile(cfg, `issue-sync-${target.upstream.replace(/[^A-Za-z0-9_-]/g, "_")}`, {
-          kind: "issue_sync",
-          repo: target.upstream,
-          full_sync: true,
-          issues: syncedIssues,
-          decisions: issueDecisions,
-        });
+
+        // Trusted author: run checks + autofix + AI review inside sandbox (respecting per-repo toggles)
+        if (target.pr_review === false && target.pr_autofix === false) {
+          summary.push({ repo: target.upstream, pr_number: pr.number, outcome: "repo_toggles_off" });
+          continue;
+        }
+        try {
+          const repoCfg = { ...cfg, reviewOn: cfg.reviewOn && target.pr_review !== false, autofixOn: cfg.autofixOn && target.pr_autofix !== false };
+          const out = assistSinglePr(repoCfg, target, pr, checksSummary, { mode: "auto", approved: false });
+          summary.push(out);
+        } catch (err) {
+          log(`assist failed on ${target.upstream}#${pr.number}: ${err.message || err}`);
+          summary.push({ repo: target.upstream, pr_number: pr.number, error: err.message || String(err) });
+        }
+      }
+
+      const prSyncPayload = {
+        kind: "pr_sync",
+        repo: target.upstream,
+        full_sync: true,
+        pull_requests: syncedPrs,
+        decisions,
+      };
+      if (shouldWriteSyncSnapshot(cfg, `pr:${target.upstream}`, prSyncPayload, forceSync)) {
+        writeResultFile(cfg, `pr-sync-${target.upstream.replace(/[^A-Za-z0-9_-]/g, "_")}`, prSyncPayload);
+      }
+
+      // ---- Sync open GitHub Issues (when issue_autopilot enabled) ----
+      if (target.issue_autopilot !== false) {
+        const issList = callPrApi(cfg, { method: "GET", path: `/repos/${target.upstream}/issues?state=open&per_page=30` });
+        if (issList.token_error) lastTokenError = issList.token_error;
+        if (issList.ok && issList.status === 200 && Array.isArray(issList.data)) {
+          const syncedIssues = [];
+          const issueDecisions = [];
+          const openPrSummary = syncedPrs.map((p) => ({ number: p.number, title: p.title }));
+          for (const iss of issList.data) {
+            if (iss.pull_request) continue; // GitHub /issues returns PRs too
+            const authorLogin = String(iss.user?.login || "");
+            const authorId = iss.user?.id != null ? Number(iss.user.id) : null;
+            const trust = checkAuthorTrust(cfg, target, authorLogin, authorId);
+            syncedIssues.push({
+              repo: target.upstream,
+              number: Number(iss.number),
+              title: String(iss.title || ""),
+              body: String(iss.body || "").slice(0, 6000),
+              author_login: authorLogin,
+              author_id: authorId,
+              state: String(iss.state || "open"),
+              trusted: trust.trusted,
+              html_url: iss.html_url || null,
+              labels: (iss.labels || []).map((l) => String(l.name || "")),
+              updated_at: iss.updated_at || new Date().toISOString(),
+            });
+            if (!trust.trusted) {
+              issueDecisions.push({
+                kind: "issue_untrusted_run",
+                ref_key: `issue-untrusted:${target.upstream}#${iss.number}`,
+                repo: target.upstream,
+                issue_number: Number(iss.number),
+                title: `Analyze ${target.upstream}#${iss.number}?`,
+                summary: `Issue "${iss.title}" by @${authorLogin} is from a first-time author. Approve to run deep analysis and get repair options.`,
+                options: [
+                  { value: "trust_and_fix_issue", label: `Trust @${authorLogin} & analyze`, tone: "primary" },
+                  { value: "fix_issue_once", label: "Analyze once", tone: "secondary" },
+                  { value: "ignore", label: "Ignore", tone: "secondary" },
+                ],
+                payload: {
+                  repo: target.upstream,
+                  issue_number: Number(iss.number),
+                  author_login: authorLogin,
+                  author_id: authorId,
+                  html_url: iss.html_url || "",
+                },
+              });
+            } else {
+              const issStateFile = path.join(cfg.stateDir, `issue-${target.upstream.replace(/[^A-Za-z0-9_-]/g, "_")}-${iss.number}.json`);
+              if (!fs.existsSync(issStateFile)) {
+                try {
+                  markIssueHandled(cfg, target.upstream, iss.number, { stage: "analyzing" });
+                  runDeepAnalysis(cfg, target, {
+                    kind: "issue",
+                    issue: iss,
+                    title: iss.title || "",
+                    body: iss.body || "",
+                    openPrs: openPrSummary,
+                  });
+                } catch (err) {
+                  log(`issue analysis failed on ${target.upstream}#${iss.number}: ${err.message || err}`);
+                }
+              }
+            }
+          }
+          const issueSyncPayload = {
+            kind: "issue_sync",
+            repo: target.upstream,
+            full_sync: true,
+            issues: syncedIssues,
+            decisions: issueDecisions,
+          };
+          if (shouldWriteSyncSnapshot(cfg, `issue:${target.upstream}`, issueSyncPayload, forceSync)) {
+            writeResultFile(cfg, `issue-sync-${target.upstream.replace(/[^A-Za-z0-9_-]/g, "_")}`, issueSyncPayload);
+          }
+        }
       }
     }
-  }
 
-  // ---- Scheduled Watchers (daily >= 24h, weekly >= 7d) ----
-  const watchersData = readJsonFile(cfg.watchersFile, { watchers: [] });
-  for (const w of Array.isArray(watchersData?.watchers) ? watchersData.watchers : []) {
-    if (!w.enabled || w.schedule === "manual") continue;
-    const target = findTarget(cfg.targets, w.repo_slug);
-    if (!target || target.enabled === false) continue;
-    const intervalMs = w.schedule === "weekly" ? 7 * 86400_000 : 86400_000;
-    const lastMs = w.last_run_at ? Date.parse(w.last_run_at) : 0;
-    if (Number.isFinite(lastMs) && Date.now() - lastMs < intervalMs) continue;
-    try {
-      runWatcher(cfg, target, w);
-    } catch (err) {
-      log(`watcher #${w.id} (${w.name}) failed: ${err.message || err}`);
+    // ---- Scheduled Watchers (daily >= 24h, weekly >= 7d) ----
+    const watchersData = readJsonFile(cfg.watchersFile, { watchers: [] });
+    for (const w of Array.isArray(watchersData?.watchers) ? watchersData.watchers : []) {
+      if (!w.enabled || w.schedule === "manual") continue;
+      const target = findTarget(cfg.targets, w.repo_slug);
+      if (!target || target.enabled === false) continue;
+      const intervalMs = w.schedule === "weekly" ? 7 * 86400_000 : 86400_000;
+      const lastMs = w.last_run_at ? Date.parse(w.last_run_at) : 0;
+      if (Number.isFinite(lastMs) && Date.now() - lastMs < intervalMs) continue;
+      try {
+        runWatcher(cfg, target, w);
+      } catch (err) {
+        log(`watcher #${w.id} (${w.name}) failed: ${err.message || err}`);
+      }
     }
-  }
 
-  try {
-    const statusFile = path.join(cfg.dataDir, "state", "pr-assist-status.json");
-    fs.mkdirSync(path.dirname(statusFile), { recursive: true });
-    atomicWriteJson(
-      statusFile,
-      {
-        synced_at: new Date().toISOString(),
-        token_error: lastTokenError,
-        errors: syncErrors,
-        pr_count: summary.length,
-      },
-      0o660,
-    );
-  } catch {
-    /* best effort */
-  }
+    try {
+      const statusFile = path.join(cfg.dataDir, "state", "pr-assist-status.json");
+      fs.mkdirSync(path.dirname(statusFile), { recursive: true });
+      atomicWriteJson(
+        statusFile,
+        {
+          synced_at: new Date().toISOString(),
+          token_error: lastTokenError,
+          errors: syncErrors,
+          pr_count: summary.length,
+        },
+        0o660,
+      );
+    } catch {
+      /* best effort */
+    }
 
-  return { manual: manualResults, prs: summary };
+    return { manual: manualResults, prs: summary };
+  } finally {
+    releasePrAssistLock(lock);
+  }
 }

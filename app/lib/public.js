@@ -17,10 +17,12 @@
  */
 import crypto from "node:crypto";
 import express, { Router } from "express";
-import { getDb, createRequestIncident, listDistinctCustomerRepoSlugs, upsertDecision, listRepositories } from "./db.js";
+import { getDb, createRequestIncident, listDistinctCustomerRepoSlugs, upsertDecision, listDecisions, listRepositories, addIncidentEvent } from "./db.js";
 import { redactIdentifyingDetails, mergeKnownSlugs, getExtraRedactSlugs } from "./redact.js";
 import { escapeHtml as esc, publicLayout } from "./layout.js";
 import { notifyAll } from "./web-push.js";
+import { enqueuePrAssistJob } from "./queue.js";
+import { isSlug } from "./targets.js";
 
 const num = (v, d) => (Number.isFinite(Number(v)) && v !== "" && v != null ? Number(v) : d);
 export const LIMITS = {
@@ -272,36 +274,77 @@ export function createPublicRouter({ adminPath = "" } = {}) {
       contact: contact ? clean(contact) : null,
     });
     try {
-      const defaultRepo = listRepositories()[0]?.slug || "";
-      const { decision, created: decCreated } = upsertDecision({
-        kind: "incident_to_issue",
-        ref_key: `incident-report:${inc.id}`,
-        repo: defaultRepo || null,
-        incident_id: inc.id,
-        title: `Approve report: ${cleanTitle}`,
-        summary: cleanBody.slice(0, 260),
-        options: [
-          { value: "create_issue_and_fix", label: "Create GitHub issue & fix", tone: "primary" },
-          { value: "ignore", label: "Dismiss", tone: "secondary" },
-        ],
-        payload: {
+      const repos = listRepositories().filter((r) => r && r.enabled !== 0 && isSlug(r.slug));
+      const hintText = `${cleanTitle}\n${cleanBody}`.toLowerCase();
+      let defaultRepo = "";
+      if (repos.length) {
+        const named = repos
+          .map((r) => ({ slug: r.slug, name: r.slug.split("/")[1].toLowerCase().replace(/\.neo$/, "") }))
+          .filter((x) => x.name && x.name !== "neo" && x.name.length >= 3)
+          .sort((a, b) => b.name.length - a.name.length);
+        const hit = named.find((x) => hintText.includes(x.name));
+        defaultRepo = hit ? hit.slug : (repos.find((r) => r.slug.toLowerCase().endsWith("/neo")) || repos[0]).slug;
+      }
+      const prAssistOn = ["1", "true", "yes", "on"].includes(String(process.env.OPS_PR_ASSIST || "").toLowerCase());
+      if (prAssistOn && defaultRepo) {
+        const recent = listDecisions({ status: "all", limit: 15 })
+          .filter((d) => d.status === "pending" || d.status === "resolved")
+          .slice(0, 12)
+          .map((d) => ({
+            id: d.id,
+            status: d.status,
+            repo: d.repo || "",
+            title: String(d.title || "").slice(0, 120),
+            summary: String(d.summary || "").slice(0, 220),
+          }));
+        enqueuePrAssistJob({
+          repo: defaultRepo,
+          action: "analyze_report",
+          approved: true,
+          payload: {
+            incident_id: inc.id,
+            source: "manual",
+            request_type: b.type === "feature" ? "feature" : "bug",
+            unit: "",
+            severity: "warning",
+            title: cleanTitle,
+            report_body: cleanBody,
+            available_repos: repos.map((r) => r.slug),
+            recent_decisions: recent,
+          },
+        });
+        addIncidentEvent(inc.id, "analysis_enqueued", `Deep analysis queued on ${defaultRepo}`, { repo: defaultRepo });
+      } else {
+        const { decision, created: decCreated } = upsertDecision({
+          kind: "incident_to_issue",
+          ref_key: `incident-report:${inc.id}`,
+          repo: defaultRepo || null,
           incident_id: inc.id,
-          issue_title: cleanTitle,
-          issue_body: cleanBody,
-          default_repo: defaultRepo,
-        },
-      });
-      if (decCreated && decision) {
-        Promise.resolve()
-          .then(() =>
-            notifyAll({
-              title: decision.title,
-              body: "Anonymized report waiting in Inbox.",
-              url: "/admin/inbox",
-              tag: `decision-${decision.id}`,
-            }),
-          )
-          .catch(() => {});
+          title: `Approve report: ${cleanTitle}`,
+          summary: cleanBody.slice(0, 260),
+          options: [
+            { value: "create_issue_and_fix", label: "Create GitHub issue & fix", tone: "primary" },
+            { value: "ignore", label: "Dismiss", tone: "secondary" },
+          ],
+          payload: {
+            incident_id: inc.id,
+            issue_title: cleanTitle,
+            issue_body: cleanBody,
+            default_repo: defaultRepo,
+          },
+        });
+        if (decCreated && decision) {
+          Promise.resolve()
+            .then(() =>
+              notifyAll({
+                title: decision.title,
+                body: "Anonymized report waiting in Inbox.",
+                url: "/admin/inbox",
+                tag: `decision-${decision.id}`,
+              }),
+            )
+            .catch(() => {});
+        }
       }
     } catch {
       /* ignore */

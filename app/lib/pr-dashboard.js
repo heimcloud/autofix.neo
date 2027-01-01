@@ -40,6 +40,8 @@ import {
   listTrustedAuthors,
   addTrustedAuthor,
   removeTrustedAuthor,
+  createRequestIncident,
+  addIncidentEvent,
 } from "./db.js";
 import {
   enqueuePrAssistJob,
@@ -177,6 +179,8 @@ function renderDecisionRow(d, base, { readOnly, repos }) {
     pr_untrusted_run: ["New PR author", "warn"],
     issue_untrusted_run: ["New issue author", "warn"],
     incident_to_issue: ["Anonymized report", "info"],
+    report_options: [payload.request_type === "feature" ? "Feature request" : "Analyzed report", "info"],
+    issue_options: ["Analyzed issue", "info"],
     pr_decision: ["Hermes question", "info"],
     issue_decision: ["Hermes question", "info"],
     watcher_decision: ["Update decision", "warn"],
@@ -184,6 +188,7 @@ function renderDecisionRow(d, base, { readOnly, repos }) {
   };
   const [kindText, kindTone] = kindLabels[d.kind] || [d.kind.replace(/_/g, " "), "muted"];
 
+  const repairOptions = Array.isArray(payload.repair_options) ? payload.repair_options : [];
   const defaultOptions = options.length
     ? options
     : [
@@ -193,31 +198,50 @@ function renderDecisionRow(d, base, { readOnly, repos }) {
 
   const isSimpleOneTap = d.kind === "pr_untrusted_run" || d.kind === "issue_untrusted_run";
   const isIncidentReport = d.kind === "incident_to_issue";
+  const isOptionDecision = (d.kind === "report_options" || d.kind === "issue_options") && repairOptions.length > 0;
+
+  let optionsCardHtml = "";
+  if (isOptionDecision) {
+    optionsCardHtml = `<div class="options-list">
+      ${repairOptions
+        .map(
+          (opt, idx) => `<div class="option-card${opt.recommended ? " recommended" : ""}">
+            <div class="option-head">
+              <strong>${idx + 1}. ${escapeHtml(opt.label || opt.id)}</strong>
+              ${opt.recommended ? badge("Recommended", "ok") : ""}
+            </div>
+            ${opt.description ? `<p class="option-desc">${escapeHtml(opt.description)}</p>` : ""}
+          </div>`,
+        )
+        .join("")}
+    </div>`;
+  }
 
   let controlsHtml = "";
   if (!isPending) {
+    const chosenObj = repairOptions.find((o) => o.id === d.choice);
     controlsHtml = `<div class="row-meta">
       ${badge(d.status, d.status === "resolved" ? "ok" : "muted")}
-      <span>Choice: <strong>${escapeHtml(d.choice || "—")}</strong></span>
+      <span>Choice: <strong>${escapeHtml(chosenObj?.label || d.choice || "—")}</strong></span>
       ${d.note ? `<span>· ${escapeHtml(d.note)}</span>` : ""}
       <span>· ${escapeHtml(shortDate(d.resolved_at))}</span>
     </div>`;
   } else if (!readOnly) {
-    const repoSelect =
-      isIncidentReport && repos.length
-        ? `<select name="target_repo" aria-label="Target repository">
-            ${repos
-              .map(
-                (r) =>
-                  `<option value="${escapeHtml(r.slug)}"${r.slug === (d.repo || payload.default_repo) ? " selected" : ""}>${escapeHtml(r.slug)}</option>`,
-              )
-              .join("")}
-          </select>`
-        : "";
+    const showRepoSelect = (isIncidentReport || d.kind === "report_options") && repos.length > 1;
+    const repoSelect = showRepoSelect
+      ? `<select name="target_repo" aria-label="Target repository">
+          ${repos
+            .map(
+              (r) =>
+                `<option value="${escapeHtml(r.slug)}"${r.slug === (d.repo || payload.default_repo) ? " selected" : ""}>${escapeHtml(r.slug)}</option>`,
+            )
+            .join("")}
+        </select>`
+      : "";
 
     const noteInput = isSimpleOneTap
       ? ""
-      : `<input type="text" name="note" placeholder="Optional instruction for Hermes…" maxlength="1000" />`;
+      : `<input type="text" name="note" placeholder="${isOptionDecision ? "Optional extra note for the chosen option…" : "Optional instruction for Hermes…"}" maxlength="1000" />`;
 
     controlsHtml = `<form method="post" action="${base}/decisions/${d.id}/resolve" class="row-actions">
       ${repoSelect}
@@ -246,6 +270,8 @@ function renderDecisionRow(d, base, { readOnly, repos }) {
       </div>
     </div>
     ${d.summary ? `<p class="row-summary">${escapeHtml(d.summary)}</p>` : ""}
+    ${optionsCardHtml}
+    ${isOptionDecision && isPending ? `<p class="page-sub" style="margin:0.35rem 0 0">Picking an option opens the fix PR and merges it automatically once CI passes. Personal data is censored before posting to GitHub.</p>` : ""}
     ${isIncidentReport && isPending ? `<p class="page-sub" style="margin:0.25rem 0 0">Personal data (names, hostnames, emails, phone numbers, internal board metadata) is automatically censored before creating the GitHub issue.</p>` : ""}
     ${controlsHtml}
   </li>`;
@@ -354,7 +380,8 @@ function renderIssueRow(iss, base, { readOnly, trustedSet }) {
               <input type="hidden" name="repo" value="${escapeHtml(iss.repo)}" />
               <input type="hidden" name="issue_number" value="${iss.number}" />
               <input type="hidden" name="return_to" value="${base}/prs?tab=issues" />
-              <button class="btn primary sm" type="submit" name="action" value="fix_issue">Investigate &amp; open PR</button>
+              <button class="btn primary sm" type="submit" name="action" value="analyze_issue">Analyze &amp; propose options</button>
+              <button class="btn sm" type="submit" name="action" value="fix_issue">Fix directly</button>
             </form>
           </div>`
     }
@@ -510,7 +537,7 @@ export function registerPrDashboardRoutes(router, { readOnly = false, refuseMuta
       <div class="page-header">
         <div>
           <h1>Inbox ${pendingCount ? `<span class="count-pill">${pendingCount}</span>` : ""}</h1>
-          <p class="page-sub">First-time PR and issue approvals, anonymized reports, and questions Hermes raised in the background.</p>
+          <p class="page-sub">Deep-analyzed issues and feature requests with repair options. Pick your favorite option to implement and auto-merge.</p>
         </div>
         <div class="header-actions">
           <a class="btn sm" href="${base}/inbox${showAll ? "" : "?show=all"}">${showAll ? "Pending only" : "History"}</a>
@@ -525,6 +552,42 @@ export function registerPrDashboardRoutes(router, { readOnly = false, refuseMuta
           }
         </div>
       </div>
+
+      ${
+        readOnly || !repos.length
+          ? ""
+          : `<details class="disclosure" style="margin:0 0 1rem">
+              <summary><span>${icons.plus(14)} New bug report or feature request</span><span>Expand</span></summary>
+              <div class="disclosure-body">
+                <form method="post" action="${base}/inbox/request" class="form-grid">
+                  <div class="field">
+                    <label>Repository</label>
+                    <select name="repo">
+                      ${repos.map((r) => `<option value="${escapeHtml(r.slug)}"${r.slug.toLowerCase().endsWith("/neo") ? " selected" : ""}>${escapeHtml(r.slug)}</option>`).join("")}
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label>Type</label>
+                    <select name="type">
+                      <option value="feature">Feature request</option>
+                      <option value="bug">Bug report</option>
+                    </select>
+                  </div>
+                  <div class="field full">
+                    <label>Title</label>
+                    <input type="text" name="title" required maxlength="140" placeholder="Short summary of the bug or feature" />
+                  </div>
+                  <div class="field full">
+                    <label>Details</label>
+                    <textarea name="body" required maxlength="6000" placeholder="Describe what you want or what broke. Hermes will deeply inspect the codebase and bring back a 2-sentence summary plus concrete options."></textarea>
+                  </div>
+                  <div class="field actions">
+                    <button class="btn primary sm" type="submit">Analyze &amp; propose options</button>
+                  </div>
+                </form>
+              </div>
+            </details>`
+      }
 
       <section class="panel">
         ${
@@ -553,6 +616,59 @@ export function registerPrDashboardRoutes(router, { readOnly = false, refuseMuta
         body,
       }),
     );
+  });
+
+  router.post("/inbox/request", (req, res) => {
+    const base = req.adminBase;
+    if (refuseMutations(res, base)) return;
+    const repos = ensureReposSeeded();
+    const repo = String(req.body?.repo || "").trim() || repos[0]?.slug || "";
+    const type = req.body?.type === "bug" ? "bug" : "feature";
+    const title = String(req.body?.title || "").replace(/\s+/g, " ").trim().slice(0, 140);
+    const body = String(req.body?.body || "").trim().slice(0, 6000);
+    if (!repo || !title || !body) {
+      return res.redirect(303, `${base}/inbox?err=${encodeURIComponent("Repository, title, and details are required")}`);
+    }
+    try {
+      const inc = createRequestIncident({
+        source: "admin",
+        title,
+        requestType: type,
+        body,
+        logsExcerpt: body,
+        targetRepo: repo,
+      });
+      const recent = listDecisions({ status: "all", limit: 15 })
+        .filter((d) => d.status === "pending" || d.status === "resolved")
+        .slice(0, 12)
+        .map((d) => ({
+          id: d.id,
+          status: d.status,
+          repo: d.repo || "",
+          title: String(d.title || "").slice(0, 120),
+          summary: String(d.summary || "").slice(0, 220),
+        }));
+      enqueuePrAssistJob({
+        repo,
+        action: "analyze_report",
+        approved: true,
+        payload: {
+          incident_id: inc.id,
+          source: "admin",
+          request_type: type,
+          unit: "",
+          severity: "info",
+          title,
+          report_body: body,
+          available_repos: repos.map((r) => r.slug),
+          recent_decisions: recent,
+        },
+      });
+      addIncidentEvent(inc.id, "analysis_enqueued", `Deep analysis queued on ${repo} (admin ${type} request)`, { repo });
+      return res.redirect(303, `${base}/inbox?msg=${encodeURIComponent(`Queued deep analysis on ${repo}. Options will appear here shortly.`)}`);
+    } catch (err) {
+      return res.redirect(303, `${base}/inbox?err=${encodeURIComponent(err.message)}`);
+    }
   });
 
   router.post("/decisions/:id/resolve", (req, res) => {
@@ -606,24 +722,49 @@ export function registerPrDashboardRoutes(router, { readOnly = false, refuseMuta
         enqueuePrAssistJob({
           repo: decision.repo || payload.repo,
           issue_number: payload.issue_number || decision.pr_number,
-          action: "fix_issue",
+          action: "analyze_issue",
           decision_id: id,
           choice,
           note,
           approved: true,
         });
-        msg = `Trusted @${payload.author_login} and queued fix PR for ${decision.repo}#${payload.issue_number || decision.pr_number}.`;
+        msg = `Trusted @${payload.author_login} and queued deep analysis for ${decision.repo}#${payload.issue_number || decision.pr_number}.`;
       } else if (choice === "fix_issue_once") {
         enqueuePrAssistJob({
           repo: decision.repo || payload.repo,
           issue_number: payload.issue_number || decision.pr_number,
-          action: "fix_issue",
+          action: "analyze_issue",
           decision_id: id,
           choice,
           note,
           approved: true,
         });
-        msg = `Queued one-time fix PR for ${decision.repo}#${payload.issue_number || decision.pr_number}.`;
+        msg = `Queued deep analysis for ${decision.repo}#${payload.issue_number || decision.pr_number}.`;
+      } else if (!isDismiss && (decision.kind === "report_options" || decision.kind === "issue_options")) {
+        const chosenRepo = targetRepo || decision.repo || payload.repo || payload.default_repo;
+        if (!chosenRepo) throw new Error("Add a repository under Repos first.");
+        const repairOptions = Array.isArray(payload.repair_options) ? payload.repair_options : [];
+        const chosenOpt = repairOptions.find((o) => o.id === choice) || { id: choice, label: choice, description: "", plan: "" };
+        enqueuePrAssistJob({
+          repo: chosenRepo,
+          issue_number: payload.issue_number || (decision.kind === "issue_options" ? decision.pr_number : null),
+          action: "implement_option",
+          decision_id: id,
+          choice,
+          note,
+          approved: true,
+          payload: {
+            incident_id: payload.incident_id || decision.incident_id || null,
+            issue_number: payload.issue_number || (decision.kind === "issue_options" ? decision.pr_number : null),
+            repo: chosenRepo,
+            issue_title: payload.issue_title || decision.title,
+            issue_body: payload.issue_body || decision.summary,
+            analysis_summary: payload.analysis_summary || decision.summary,
+            chosen_option: chosenOpt,
+            auto_merge: true,
+          },
+        });
+        msg = `Selected "${chosenOpt.label}" — implementing on ${chosenRepo} and auto-merging once CI passes.`;
       } else if (choice === "create_issue_and_fix") {
         if (!targetRepo) throw new Error("Add a repository under Repos first.");
         enqueuePrAssistJob({
@@ -633,7 +774,11 @@ export function registerPrDashboardRoutes(router, { readOnly = false, refuseMuta
           choice,
           note,
           approved: true,
-          payload: { issue_title: payload.issue_title || decision.title, issue_body: payload.issue_body || decision.summary },
+          payload: {
+            incident_id: payload.incident_id || decision.incident_id || null,
+            issue_title: payload.issue_title || decision.title,
+            issue_body: payload.issue_body || decision.summary,
+          },
         });
         msg = `Queued GitHub issue creation & fix PR on ${targetRepo}.`;
       } else if (!isDismiss && decision.repo && decision.pr_number) {
@@ -738,7 +883,7 @@ export function registerPrDashboardRoutes(router, { readOnly = false, refuseMuta
     const headSha = String(req.body?.head_sha || "").trim();
     const returnTo = String(req.body?.return_to || `${base}/prs`);
     const safeReturn = returnTo.startsWith(base) ? returnTo : `${base}/prs`;
-    if (!["sync", "review", "autofix", "review_and_fix", "merge_pr", "fix_issue"].includes(action)) {
+    if (!["sync", "review", "autofix", "review_and_fix", "merge_pr", "fix_issue", "analyze_issue"].includes(action)) {
       return res.redirect(303, `${safeReturn}?err=${encodeURIComponent("Unknown action")}`);
     }
     try {
@@ -756,9 +901,11 @@ export function registerPrDashboardRoutes(router, { readOnly = false, refuseMuta
           ? "Sync queued"
           : action === "merge_pr"
             ? `Queued merge for ${repo}#${prNumber}`
-            : action === "fix_issue"
-              ? `Queued fix PR for ${repo}#${issueNumber}`
-              : `Queued ${action} for ${repo}#${prNumber}`;
+            : action === "analyze_issue"
+              ? `Queued deep analysis for ${repo}#${issueNumber}`
+              : action === "fix_issue"
+                ? `Queued fix PR for ${repo}#${issueNumber}`
+                : `Queued ${action} for ${repo}#${prNumber}`;
       if (wantsJson(req)) return res.json({ ok: true, message: label });
       const sep = safeReturn.includes("?") ? "&" : "?";
       return res.redirect(303, `${safeReturn}${sep}msg=${encodeURIComponent(label)}`);

@@ -91,7 +91,43 @@ export function ingestResultsDir() {
       console.error(`[results] ${file}: ${err.message || err}`);
     }
   }
+  pruneIngestedResults(dir);
   return { ingested, errors };
+}
+
+const MAX_RETAINED_INGESTED = 200;
+const MAX_INGESTED_AGE_MS = 24 * 60 * 60_000;
+
+/** Keep results/ bounded by pruning old .ingested.json files (>24h or >200 files). */
+export function pruneIngestedResults(dir) {
+  try {
+    const entries = fs
+      .readdirSync(dir)
+      .filter((f) => f.endsWith(".ingested.json"))
+      .map((f) => {
+        const full = path.join(dir, f);
+        try {
+          const st = fs.statSync(full);
+          return { full, mtimeMs: st.mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const cutoff = Date.now() - MAX_INGESTED_AGE_MS;
+    for (let i = 0; i < entries.length; i += 1) {
+      if (i >= MAX_RETAINED_INGESTED || entries[i].mtimeMs < cutoff) {
+        try {
+          fs.unlinkSync(entries[i].full);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  } catch {
+    /* best effort */
+  }
 }
 
 /**
@@ -213,6 +249,9 @@ function applyPrAssistResult(result) {
   if (result.autofix_attempts != null) patch.autofix_attempts = result.autofix_attempts;
   if (result.last_autofix_sha != null) patch.last_autofix_sha = result.last_autofix_sha;
   if (result.autofix_summary != null) patch.autofix_summary = result.autofix_summary;
+  if (/^(?:Auto-merged|Merged PR)\b/.test(String(result.autofix_summary || ""))) {
+    patch.state = "closed";
+  }
   upsertPullRequest(patch);
 
   if (result.decision && result.decision.ref_key) {
@@ -292,6 +331,18 @@ function applyIssueFixResult(result) {
       summary: result.summary || "",
     });
   }
+  const incId = Number(result.incident_id || 0);
+  if (incId > 0) {
+    const inc = getIncident(incId);
+    if (inc && !["closed", "resolved"].includes(inc.status)) {
+      const incPatch = {};
+      if (result.pr_url) incPatch.draft_pr_url = result.pr_url;
+      if (result.pr_number) incPatch.draft_pr_number = Number(result.pr_number);
+      if (result.status === "pr_opened") incPatch.status = "pr_opened";
+      if (Object.keys(incPatch).length) updateIncident(incId, incPatch);
+      addIncidentEvent(incId, "issue_fix_result", result.summary || result.status || "Issue fix update", result);
+    }
+  }
   if (result.decision && result.decision.ref_key) {
     const d = result.decision;
     const { decision, created } = upsertDecision({
@@ -314,6 +365,75 @@ function applyIssueFixResult(result) {
       url: result.notify.url || "/admin/prs",
       tag: result.notify.tag || `issue-${repo}-${number}`,
     });
+  }
+}
+
+function applyAnalysisResult(result) {
+  const repo = String(result.repo || "");
+  const incId = Number(result.incident_id || 0);
+  const issNum = Number(result.issue_number || 0);
+  const status = String(result.status || "");
+
+  if (status === "no_problem") {
+    if (incId > 0) {
+      const inc = getIncident(incId);
+      if (inc && inc.status !== "closed") {
+        updateIncident(incId, { status: "resolved", target_repo: repo || inc.target_repo });
+        addIncidentEvent(incId, "analysis_no_problem", result.summary || "Deep analysis found no problem to fix.", result);
+      }
+    }
+    if (repo && issNum > 0) {
+      upsertGithubIssue({
+        repo,
+        number: issNum,
+        title: result.title || undefined,
+        status: "no_problem",
+        summary: result.summary || "Deep analysis found no problem to fix.",
+      });
+    }
+    return;
+  }
+
+  if (incId > 0) {
+    const inc = getIncident(incId);
+    if (inc && inc.status === "open") {
+      updateIncident(incId, { status: "triaged", target_repo: repo || inc.target_repo });
+      addIncidentEvent(incId, "analysis_complete", result.summary || "Deep analysis prepared repair options.", {
+        repo,
+        status,
+      });
+    }
+  }
+  if (repo && issNum > 0) {
+    upsertGithubIssue({
+      repo,
+      number: issNum,
+      title: result.title || undefined,
+      status: status === "needs_choice" ? "needs_choice" : status || "open",
+      summary: result.summary || "",
+    });
+  }
+  if (result.decision && result.decision.ref_key) {
+    const d = result.decision;
+    const { decision, created } = upsertDecision({
+      kind: d.kind || (issNum ? "issue_options" : "report_options"),
+      ref_key: d.ref_key,
+      repo: d.repo || repo || null,
+      pr_number: d.pr_number != null ? Number(d.pr_number) : issNum || null,
+      incident_id: d.incident_id != null ? Number(d.incident_id) : incId || null,
+      title: d.title || result.title || "Action needed",
+      summary: d.summary || result.summary || "",
+      options: Array.isArray(d.options) ? d.options : [],
+      payload: d.payload && typeof d.payload === "object" ? d.payload : {},
+    });
+    if (created && decision) {
+      fireNotify({
+        title: decision.title,
+        body: decision.summary || "Choose an option in Inbox.",
+        url: "/admin/inbox",
+        tag: `decision-${decision.id}`,
+      });
+    }
   }
 }
 
@@ -374,6 +494,10 @@ export function applyResult(result0) {
   }
   if (kind === "issue_fix") {
     applyIssueFixResult(result);
+    return;
+  }
+  if (kind === "report_analysis" || kind === "issue_analysis") {
+    applyAnalysisResult(result);
     return;
   }
   if (kind === "watcher_run") {

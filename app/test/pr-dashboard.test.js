@@ -265,3 +265,73 @@ test("v2 to v3 migration preserves existing incident columns and creates PR assi
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Inbox renders multi-choice analysis options, queues implement_option with auto_merge, and accepts new requests", async () => {
+  await withApp(async ({ baseUrl, dir }) => {
+    const { decision } = upsertDecision({
+      kind: "report_options",
+      ref_key: "report-options:777",
+      repo: "madebydamo/neo",
+      incident_id: 777,
+      title: "Fix Python docs build break",
+      summary: "Hermes installs python3 and NixOS pulls broken HTML docs. Choose how to guard the build.",
+      options: [
+        { value: "opt_1", label: "Disable HTML docs + overlay (Recommended)", tone: "primary" },
+        { value: "opt_2", label: "Overlay only", tone: "secondary" },
+        { value: "ignore", label: "Not a problem", tone: "secondary" },
+      ],
+      payload: {
+        incident_id: 777,
+        repo: "madebydamo/neo",
+        issue_title: "Fix Python docs build break",
+        issue_body: "Disable HTML docs or apply overlay.",
+        analysis_summary: "Hermes installs python3 and NixOS pulls broken HTML docs.",
+        repair_options: [
+          { id: "opt_1", label: "Disable HTML docs + overlay (Recommended)", recommended: true, description: "Turns off unused HTML docs and adds overlay.", plan: "Edit base.nix" },
+          { id: "opt_2", label: "Overlay only", recommended: false, description: "Keeps HTML docs enabled with Sphinx symlink.", plan: "Add overlay only" },
+        ],
+      },
+    });
+
+    const inboxHtml = await (await fetch(`${baseUrl}/admin/inbox`)).text();
+    assert.match(inboxHtml, /Fix Python docs build break/);
+    assert.match(inboxHtml, /Turns off unused HTML docs and adds overlay/);
+    assert.match(inboxHtml, /Keeps HTML docs enabled with Sphinx symlink/);
+    assert.match(inboxHtml, /Recommended/);
+
+    // Pick opt_2 -> enqueues implement_option with chosen_option and auto_merge=true
+    const pickRes = await fetch(`${baseUrl}/admin/decisions/${decision.id}/resolve`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ choice: "opt_2", note: "Keep docs" }),
+    });
+    assert.equal(pickRes.status, 303);
+    assert.equal(getDecision(decision.id).status, "resolved");
+
+    const queued1 = fs.readdirSync(path.join(dir, "queue", "pr-assist")).filter((f) => f.endsWith(".json"));
+    assert.equal(queued1.length, 1);
+    const implJob = JSON.parse(fs.readFileSync(path.join(dir, "queue", "pr-assist", queued1[0]), "utf8"));
+    assert.equal(implJob.action, "implement_option");
+    assert.equal(implJob.choice, "opt_2");
+    assert.equal(implJob.payload.auto_merge, true);
+    assert.equal(implJob.payload.chosen_option.id, "opt_2");
+    assert.equal(implJob.payload.chosen_option.plan, "Add overlay only");
+
+    // Submit a new feature request directly from the Inbox -> enqueues analyze_report
+    const reqRes = await fetch(`${baseUrl}/admin/inbox/request`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ repo: "madebydamo/neo", type: "feature", title: "Add dark mode toggle", body: "Allow toggling dark mode in settings." }),
+    });
+    assert.equal(reqRes.status, 303);
+    const queued2 = fs.readdirSync(path.join(dir, "queue", "pr-assist")).filter((f) => f.endsWith(".json")).sort();
+    assert.equal(queued2.length, 2);
+    const analyzeJob = JSON.parse(fs.readFileSync(path.join(dir, "queue", "pr-assist", queued2[1]), "utf8"));
+    assert.equal(analyzeJob.action, "analyze_report");
+    assert.equal(analyzeJob.repo, "madebydamo/neo");
+    assert.equal(analyzeJob.payload.request_type, "feature");
+    assert.equal(analyzeJob.payload.title, "Add dark mode toggle");
+  });
+});

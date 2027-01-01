@@ -367,6 +367,40 @@ a:hover { text-decoration: underline; }
   word-break: break-word;
 }
 
+.options-list {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.option-card {
+  padding: 0.65rem 0.8rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--canvas);
+}
+
+.option-card.recommended {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: color-mix(in srgb, var(--accent-tint) 45%, var(--canvas));
+}
+
+.option-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.875rem;
+  color: var(--ink);
+}
+
+.option-desc {
+  margin: 0.3rem 0 0;
+  font-size: 0.825rem;
+  color: var(--ink-secondary);
+  line-height: 1.45;
+}
+
 .row-actions {
   display: flex;
   flex-wrap: wrap;

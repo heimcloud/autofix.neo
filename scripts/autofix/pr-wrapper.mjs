@@ -50,7 +50,7 @@ import { findIdentifierHits, getExtraRedactSlugs } from "../../app/lib/redact.js
 
 export const CODEOWNERS_PATHS = ["CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"];
 export const BRANCH_RE = /^(fix|ops|autofix)\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/;
-export const ASSIST_MARKERS = ["<!-- neo-ai-review -->", "<!-- neo-pr-autofix -->", "<!-- neo-watcher -->", "<!-- neo-issue-fix -->"];
+export const ASSIST_MARKERS = ["<!-- neo-ai-review -->", "<!-- neo-pr-autofix -->", "<!-- neo-watcher -->", "<!-- neo-issue-fix -->", "<!-- neo-auto-merge -->"];
 const MAX_BODY = 60000;
 
 function hasAssistMarker(text) {
