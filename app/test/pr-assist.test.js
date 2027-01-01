@@ -570,6 +570,8 @@ test("deep analysis filters no_problem, proposes multiple-choice options, and ch
   fs.writeFileSync(tokenFile, "ghp_0123456789abcdef0123456789abcdef0123", { mode: 0o600 });
 
   const createdIssues = [];
+  const closedIssues = [];
+  const issueComments = [];
   const createdPrs = [];
   const mergedPrs = [];
   const apiServer = http.createServer((req, res) => {
@@ -582,7 +584,31 @@ test("deep analysis filters no_problem, proposes multiple-choice options, and ch
         return res.end(JSON.stringify(createdPrs.filter((p) => p.state === "open")));
       }
       if (req.method === "GET" && u.pathname === "/repos/madebydamo/neo/issues") {
-        return res.end(JSON.stringify(createdIssues));
+        return res.end(JSON.stringify(createdIssues.filter((i) => i.state === "open")));
+      }
+      if (req.method === "GET" && /^\/repos\/madebydamo\/neo\/issues\/\d+$/.test(u.pathname)) {
+        const n = Number(u.pathname.split("/").pop());
+        const found = createdIssues.find((i) => i.number === n);
+        if (!found) {
+          res.statusCode = 404;
+          return res.end(JSON.stringify({ message: "Not Found" }));
+        }
+        return res.end(JSON.stringify(found));
+      }
+      if (req.method === "PATCH" && /^\/repos\/madebydamo\/neo\/issues\/\d+$/.test(u.pathname)) {
+        const n = Number(u.pathname.split("/").pop());
+        const parsed = JSON.parse(body || "{}");
+        const found = createdIssues.find((i) => i.number === n);
+        if (found) found.state = parsed.state || "closed";
+        closedIssues.push({ number: n, ...parsed });
+        return res.end(JSON.stringify(found || { number: n, state: "closed" }));
+      }
+      if (req.method === "POST" && /^\/repos\/madebydamo\/neo\/issues\/\d+\/comments$/.test(u.pathname)) {
+        const n = Number(u.pathname.split("/").at(-2));
+        const parsed = JSON.parse(body || "{}");
+        issueComments.push({ number: n, body: parsed.body });
+        res.statusCode = 201;
+        return res.end(JSON.stringify({ id: 900 + issueComments.length, body: parsed.body }));
       }
       if (req.method === "POST" && u.pathname === "/repos/madebydamo/neo/issues") {
         const parsed = JSON.parse(body || "{}");
@@ -795,6 +821,13 @@ fi
     // Because the mock check-runs returned success immediately, the same pass auto-merged it!
     assert.equal(mergedPrs.length, 1, "chosen option PR should auto-merge once CI passes");
     assert.equal(mergedPrs[0].merge_method, "rebase");
+    // Linked GitHub issue must close automatically even when merging into non-default branch `dev`.
+    assert.equal(closedIssues.length, 1, "linked issue should auto-close after PR merges into dev");
+    assert.equal(closedIssues[0].number, 50);
+    assert.equal(closedIssues[0].state, "closed");
+    assert.equal(closedIssues[0].state_reason, "completed");
+    assert.equal(issueComments.length, 1);
+    assert.match(issueComments[0].body, /Closed automatically after #60 merged into `dev`/);
   } finally {
     apiServer.closeAllConnections?.();
     apiServer.close();

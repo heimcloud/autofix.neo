@@ -1334,6 +1334,7 @@ export function runIssueFix(cfg, target, issue, { note = "", chosenOption = null
         writeResultFile(cfg, `issue-fix-${num}`, { kind: "issue_fix", repo, issue_number: num, incident_id: incidentId || null, title: issue.title, status: "error", summary: `Pushed ${branch}, but opening PR failed: ${pr.reason}` });
         return { outcome: "pr_failed", reason: pr.reason };
       }
+      markIssueHandled(cfg, repo, num, { stage: "pr_opened", pr_number: pr.number });
       writeResultFile(cfg, `issue-fix-${num}`, {
         kind: "issue_fix",
         repo,
@@ -1484,15 +1485,70 @@ export function runWatcher(cfg, target, watcher) {
   }
 }
 
+function issueStatePath(cfg, repo, issueNumber) {
+  const slug = String(repo).replace(/[^A-Za-z0-9_-]/g, "_");
+  return path.join(cfg.stateDir, `issue-${slug}-${issueNumber}.json`);
+}
+
+function readIssueState(cfg, repo, issueNumber) {
+  return readJsonFile(issueStatePath(cfg, repo, issueNumber), null);
+}
+
 function markIssueHandled(cfg, repo, issueNumber, meta = {}) {
   try {
-    const slug = String(repo).replace(/[^A-Za-z0-9_-]/g, "_");
-    const file = path.join(cfg.stateDir, `issue-${slug}-${issueNumber}.json`);
+    const file = issueStatePath(cfg, repo, issueNumber);
+    const prev = readJsonFile(file, {});
     fs.mkdirSync(cfg.stateDir, { recursive: true });
-    atomicWriteJson(file, { handled_at: new Date().toISOString(), ...meta }, 0o640);
+    atomicWriteJson(file, { ...prev, handled_at: new Date().toISOString(), ...meta }, 0o640);
   } catch {
     /* best effort */
   }
+}
+
+/** Extract referenced GitHub issue numbers from a PR body (`Fixes #N`) or `autofix/issue-N` branch. */
+export function extractLinkedIssueNumbers(pr) {
+  const found = new Set();
+  const body = String(pr?.body || "");
+  for (const m of body.matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#([1-9]\d{0,8})\b/gi)) {
+    found.add(Number(m[1]));
+  }
+  const ref = String(pr?.head?.ref || "");
+  const bm = /^(?:autofix|fix)\/issue-([1-9]\d{0,8})(?:$|[^0-9])/.exec(ref);
+  if (bm) found.add(Number(bm[1]));
+  return [...found].sort((a, b) => a - b);
+}
+
+/**
+ * Explicitly close GitHub issues referenced by a merged PR.
+ * GitHub only auto-closes `Fixes #N` when merging into the repo's default branch
+ * (for example `master`), so PRs merged into `dev` leave linked issues open unless
+ * Autofix closes them explicitly.
+ */
+function closeLinkedIssues(cfg, target, pr, extraIssueNumbers = []) {
+  const nums = [...new Set([...extractLinkedIssueNumbers(pr), ...extraIssueNumbers.map(Number).filter((n) => Number.isInteger(n) && n > 0)])];
+  const baseRef = String(pr?.base?.ref || target.baseRef || "default");
+  const prNum = Number(pr?.number || 0);
+  const closed = [];
+  for (const issueNum of nums) {
+    const patchRes = callPrApi(cfg, {
+      method: "PATCH",
+      path: `/repos/${target.upstream}/issues/${issueNum}`,
+      body: { state: "closed", state_reason: "completed" },
+    });
+    if (patchRes.ok && patchRes.status >= 200 && patchRes.status < 300) {
+      closed.push(issueNum);
+      markIssueHandled(cfg, target.upstream, issueNum, { stage: "closed", closed_by_pr: prNum || null });
+      if (prNum > 0) {
+        callPrApi(cfg, {
+          method: "POST",
+          path: `/repos/${target.upstream}/issues/${issueNum}/comments`,
+          body: { body: `${ISSUE_FIX_MARKER}\nClosed automatically after #${prNum} merged into \`${baseRef}\`.` },
+        });
+      }
+      log(`closed linked issue ${target.upstream}#${issueNum} (PR #${prNum} merged into ${baseRef})`);
+    }
+  }
+  return closed;
 }
 
 function createCensoredGithubIssue(cfg, target, { rawTitle, rawBody }) {
@@ -1727,6 +1783,7 @@ function drainManualJobs(cfg) {
         if (!mergeRes.ok || mergeRes.status < 200 || mergeRes.status >= 300) {
           throw new Error(`merge failed: ${mergeRes.data?.message || mergeRes.reason || `HTTP ${mergeRes.status}`}`);
         }
+        closeLinkedIssues(cfg, target, prRes.data);
         writeResultFile(cfg, `pr-merge-${job.pr_number}`, {
           kind: "pr_assist",
           repo: target.upstream,
@@ -1891,6 +1948,7 @@ export function runPrAssist(cfg = prAssistConfig()) {
           });
           if (mRes.ok && mRes.status >= 200 && mRes.status < 300) {
             log(`auto-merged ${target.upstream}#${pr.number}`);
+            closeLinkedIssues(cfg, target, pr);
             writeResultFile(cfg, `pr-automerge-${pr.number}`, {
               kind: "pr_assist",
               repo: target.upstream,
@@ -1998,8 +2056,19 @@ export function runPrAssist(cfg = prAssistConfig()) {
                 },
               });
             } else {
-              const issStateFile = path.join(cfg.stateDir, `issue-${target.upstream.replace(/[^A-Za-z0-9_-]/g, "_")}-${iss.number}.json`);
-              if (!fs.existsSync(issStateFile)) {
+              const issState = readIssueState(cfg, target.upstream, iss.number);
+              if (issState?.pr_number && issState.stage !== "closed") {
+                // Linked PR may have been merged manually into a non-default branch (e.g. dev); close the issue now.
+                const linkedPr = callPrApi(cfg, { method: "GET", path: `/repos/${target.upstream}/pulls/${issState.pr_number}` });
+                if (linkedPr.ok && linkedPr.status === 200 && linkedPr.data?.merged) {
+                  const closed = closeLinkedIssues(cfg, target, linkedPr.data, [iss.number]);
+                  if (closed.includes(Number(iss.number))) {
+                    syncedIssues[syncedIssues.length - 1].state = "closed";
+                    continue;
+                  }
+                }
+              }
+              if (!issState) {
                 try {
                   markIssueHandled(cfg, target.upstream, iss.number, { stage: "analyzing" });
                   runDeepAnalysis(cfg, target, {

@@ -242,6 +242,22 @@ export function checkRequest(req, { targets = loadTargets(), prAssist = false } 
     }
     refuse(`${method} /issues is not allowed`);
   }
+  if ((r = /^\/issues\/([1-9]\d{0,8})$/.exec(rest))) {
+    const number = Number(r[1]);
+    if (method === "GET") {
+      if (qs) refuse("no query");
+      return { kind: "get_issue", target, number };
+    }
+    if (method === "PATCH") {
+      if (!prAssist) refuse("closing issues is not allowed");
+      if (qs) refuse("no query on close issue");
+      allowOnlyKeys(body, ["state", "state_reason"], "close issue");
+      if (body.state !== "closed") refuse("PATCH /issues/N only allows state='closed'");
+      if (body.state_reason != null && !["completed", "not_planned"].includes(body.state_reason)) refuse("bad state_reason");
+      return { kind: "close_issue", target, number, needsAssist: true };
+    }
+    refuse(`${method} /issues/N is not allowed`);
+  }
   if ((r = /^\/pulls\/([1-9]\d{0,8})\/merge$/.exec(rest))) {
     if (!prAssist) refuse("merge is not allowed");
     if (method !== "PUT") refuse(`${method} /pulls/N/merge is not allowed`);
@@ -471,13 +487,21 @@ export async function handle(req, env = process.env) {
       }
     } else {
       const pr = await call(base, token, "GET", `/repos/${ck.target.upstream}/pulls/${ck.number}`);
-      if (pr.status !== 200) return { code: 3, out: { ok: false, refused: true, reason: `ownership check failed (HTTP ${pr.status})` } };
-      const allowAssist = ck.needsOwnership === "fork_or_assist" && prAssistOn && pr.data?.state === "open";
-      if (!isForkPull(pr.data, ck.target) && !allowAssist) {
-        return { code: 3, out: { ok: false, refused: true, reason: "not a PR from the configured fork (fix/* | ops/* branch)" } };
-      }
-      if (ck.needsOwnership === "bot" && !isOwnPull(pr.data, ck.target, botLogin)) {
-        return { code: 3, out: { ok: false, refused: true, reason: "not a PR opened by the autofix bot from the configured fork" } };
+      if (pr.status === 404 && ck.needsOwnership === "fork_or_assist" && prAssistOn) {
+        // Assist marker comments may also be posted on plain GitHub issues (e.g. closing note).
+        const iss = await call(base, token, "GET", `/repos/${ck.target.upstream}/issues/${ck.number}`);
+        if (iss.status !== 200) {
+          return { code: 3, out: { ok: false, refused: true, reason: `issue ownership check failed (HTTP ${iss.status})` } };
+        }
+      } else {
+        if (pr.status !== 200) return { code: 3, out: { ok: false, refused: true, reason: `ownership check failed (HTTP ${pr.status})` } };
+        const allowAssist = ck.needsOwnership === "fork_or_assist" && prAssistOn && pr.data?.state === "open";
+        if (!isForkPull(pr.data, ck.target) && !allowAssist) {
+          return { code: 3, out: { ok: false, refused: true, reason: "not a PR from the configured fork (fix/* | ops/* branch)" } };
+        }
+        if (ck.needsOwnership === "bot" && !isOwnPull(pr.data, ck.target, botLogin)) {
+          return { code: 3, out: { ok: false, refused: true, reason: "not a PR opened by the autofix bot from the configured fork" } };
+        }
       }
     }
   }
