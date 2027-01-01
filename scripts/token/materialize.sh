@@ -26,21 +26,15 @@ OWNER_GROUP="${NEO_AUTOFIX_GROUP:-@group@}"
 case "$OWNER_USER" in @*@) OWNER_USER=hermes ;; esac
 case "$OWNER_GROUP" in @*@) OWNER_GROUP=hermes ;; esac
 
-tmp=""
-dir_ready=0
+stage_dir=""
 
-# Hand the dir (back) to the owner on every exit path, drop partial temp
-# files, and turn any unexpected failure into a warning + exit 0.
+# Clean up our private staging dir on every exit path and turn any unexpected
+# failure into a warning + exit 0 so activations / timers never fail.
 finish() {
   local rc=$?
   set +e
-  if [[ -n "$tmp" ]]; then
-    rm -f -- "$tmp"
-  fi
-  if [[ "$dir_ready" == 1 ]]; then
-    chown -- "$OWNER_USER:$OWNER_GROUP" "$TOKEN_DIR" &&
-      chmod 0700 "$TOKEN_DIR" ||
-      rc=1
+  if [[ -n "$stage_dir" ]]; then
+    rm -rf -- "$stage_dir"
   fi
   if [[ "$rc" != 0 ]]; then
     echo "neo-autofix: WARNING materialize failed (rc=$rc); token may be unavailable, triage-only" >&2
@@ -58,48 +52,61 @@ if command -v getent >/dev/null 2>&1 && ! getent group "$OWNER_GROUP" >/dev/null
   exit 0
 fi
 
-# The dir must be a real directory (not a symlink / stray file).
+# Resolve the token BEFORE touching $TOKEN_DIR or $TOKEN_FILE so an active
+# worker reading the existing token never hits a missing/unreadable window.
+token=""
+token_missing_msg=""
+if [[ -n "$SOURCE" ]]; then
+  if [[ ! -f "$SOURCE" || ! -r "$SOURCE" ]]; then
+    token_missing_msg="neo-autofix: github.tokenFile $SOURCE missing or unreadable; feature off"
+  else
+    token="$(head -c 4096 -- "$SOURCE" | tr -d '\r\n' || true)"
+  fi
+else
+  if [[ ! -f "$SETTINGS" ]]; then
+    token_missing_msg="neo-autofix: no settings.toml at $SETTINGS; feature off"
+  else
+    token="$("$EXTRACT" "$SETTINGS" || true)"
+  fi
+fi
+
+# The dir must be a real directory (not a symlink / stray file), owned by
+# OWNER_USER:OWNER_GROUP mode 0700. Never chown it to root while updating: a
+# concurrent worker process must keep uninterrupted access to $TOKEN_FILE.
 if [[ -L "$TOKEN_DIR" || ( -e "$TOKEN_DIR" && ! -d "$TOKEN_DIR" ) ]]; then
   rm -f -- "$TOKEN_DIR"
 fi
 mkdir -p -- "$TOKEN_DIR"
-# Lock the dir to the invoking user (root) while writing so the owner cannot
-# race the temp file; finish() hands it to OWNER_USER:OWNER_GROUP 0700 after.
-# Also repairs a dir left with the wrong owner (e.g. an old root tmpfiles rule).
-chown -- "$(id -u):$(id -g)" "$TOKEN_DIR"
+chown -- "$OWNER_USER:$OWNER_GROUP" "$TOKEN_DIR"
 chmod 0700 "$TOKEN_DIR"
-dir_ready=1
 
-# Remove stale token (and leftover temp files) first so a cleared settings
-# key disables the feature. Only our own names — never the reserved pr-token.
-rm -f -- "$TOKEN_FILE" "$TOKEN_DIR/.${TOKEN_BASE}".tmp.* "${TOKEN_FILE}".tmp.*
+# Drop leftover temp files from older versions; never touch reserved pr-token.
+rm -f -- "$TOKEN_DIR/.${TOKEN_BASE}".tmp.* "${TOKEN_FILE}".tmp.*
 
-if [[ -n "$SOURCE" ]]; then
-  if [[ ! -f "$SOURCE" || ! -r "$SOURCE" ]]; then
-    echo "neo-autofix: github.tokenFile $SOURCE missing or unreadable; feature off"
-    exit 0
-  fi
-  token="$(head -c 4096 -- "$SOURCE" | tr -d '\r\n' || true)"
-else
-  if [[ ! -f "$SETTINGS" ]]; then
-    echo "neo-autofix: no settings.toml at $SETTINGS; feature off"
-    exit 0
-  fi
-  token="$("$EXTRACT" "$SETTINGS" || true)"
+if [[ -n "$token_missing_msg" ]]; then
+  rm -f -- "$TOKEN_FILE"
+  echo "$token_missing_msg"
+  exit 0
 fi
 if [[ -z "${token}" ]]; then
+  rm -f -- "$TOKEN_FILE"
   echo "neo-autofix: GitHub token unset; feature off"
   exit 0
 fi
 
 umask 077
-# Write via exclusive temp + rename; never echo token.
-tmp="$(mktemp "$TOKEN_DIR/.${TOKEN_BASE}.tmp.XXXXXX")"
+# Stage in a private directory on the same parent filesystem (mode 0700, owned
+# by the invoking user so the target user cannot race the temp file), then
+# atomically rename over $TOKEN_FILE so readers see either old or new, never ENOENT.
+stage_dir="$(mktemp -d "$(dirname "$TOKEN_DIR")/.neo-autofix-stage.XXXXXX")"
+chmod 0700 "$stage_dir"
+tmp="$stage_dir/$TOKEN_BASE"
 printf '%s\n' "$token" > "$tmp"
 unset token
 chown -- "$OWNER_USER:$OWNER_GROUP" "$tmp"
 chmod 0400 "$tmp"
 mv -f -- "$tmp" "$TOKEN_FILE"
-tmp=""
+rm -rf -- "$stage_dir"
+stage_dir=""
 # Confirm mode without revealing contents
 echo "neo-autofix: materialized token file mode=$(stat -c '%a' "$TOKEN_FILE") owner=$(stat -c '%U:%G' "$TOKEN_FILE")"

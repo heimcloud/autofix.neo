@@ -127,7 +127,7 @@ export async function handlePush(req, env = process.env) {
     const diffOut = runGit(repoDir, ["diff", `${baseSha}..HEAD`]);
     const hits = findIdentifierHits(`${logOut.stdout}\n${diffOut.stdout}`, { knownSlugs: getExtraRedactSlugs() });
     if (hits.length) {
-      return { code: 3, out: { ok: false, refused: true, reason: `redaction gate blocked push (${hits.length} identifier hit(s))` } };
+      return { code: 3, out: { ok: false, refused: true, hits, reason: `redaction gate blocked push (${hits.length} identifier hit(s): ${hits.join(", ")})` } };
     }
     const pushSlug = target.fork || target.upstream;
     const pushUrl = env.OPS_AUTOFIX_GITHUB_BASE
@@ -212,7 +212,7 @@ export async function handlePush(req, env = process.env) {
   const scanText = `${logOut.stdout}\n${diffOut.stdout}`;
   const hits = findIdentifierHits(scanText, { knownSlugs: getExtraRedactSlugs() });
   if (hits.length) {
-    return { code: 3, out: { ok: false, refused: true, reason: `redaction gate blocked push (${hits.length} identifier hit(s))` } };
+    return { code: 3, out: { ok: false, refused: true, hits, reason: `redaction gate blocked push (${hits.length} identifier hit(s): ${hits.join(", ")})` } };
   }
 
   // Push using an ephemeral GIT_ASKPASS script (deleted immediately in finally)

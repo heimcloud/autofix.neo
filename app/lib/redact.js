@@ -81,22 +81,67 @@ const URL_LIKE =
 const FQDN =
   /(?<![A-Za-z0-9_-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}(?![A-Za-z0-9_-])/gi;
 
-/** File extensions that are NOT ICANN TLDs (never real hostnames). */
-const NON_TLD_FILE_EXTS = new Set([
-  "nix", "js", "mjs", "cjs", "ts", "tsx", "jsx", "toml", "yaml", "yml",
-  "json", "lock", "hbs", "css", "scss", "sass", "less", "html", "htm",
-  "txt", "conf", "cfg", "ini", "env", "sql", "sqlite", "service", "timer",
-  "path", "target", "socket", "mount", "diff", "patch", "log", "svg",
-  "png", "jpg", "jpeg", "webp", "gif", "ico", "pdf", "wasm", "tar", "gz",
-  "xz", "zst", "rb", "go", "cpp", "hpp", "java", "kt", "swift", "zig",
-  "lua", "elm", "ex", "exs", "erl", "hs", "ml", "mli", "clj", "scala",
-  "php", "vue", "svelte", "astro", "proto", "graphql", "gql", "tf",
-  "tfvars", "hcl", "age", "sops", "csv", "xml", "bak", "tmp", "pem",
-  "crt", "key", "pub",
+/**
+ * Real DNS TLDs (gTLDs, ccTLDs, and private/local suffixes) matched by the
+ * bare-FQDN redactor. Matching only actual TLDs avoids corrupting dotted code
+ * and Nix attribute paths such as `documentation.doc.enable`, `python3.doc`,
+ * `environment.extraOutputsToInstall`, or `services.reporter.endpoint`.
+ * Full URLs (`https://...`) are already redacted unconditionally by URL_LIKE.
+ */
+const REAL_TLDS = new Set([
+  // Common gTLDs & infrastructure TLDs
+  "com", "net", "org", "edu", "gov", "mil", "int", "info", "biz", "name",
+  "pro", "mobi", "jobs", "tel", "aero", "coop", "museum", "travel", "arpa",
+  "app", "dev", "io", "ai", "co", "me", "tv", "cc", "sh", "gg", "to", "fm",
+  "im", "ly", "so", "vc", "ws", "xyz", "site", "online", "cloud", "tech",
+  "space", "host", "server", "digital", "network", "systems", "solutions",
+  "services", "software", "tools", "studio", "design", "agency", "works",
+  "world", "today", "live", "life", "link", "page", "blog", "wiki", "zone",
+  "store", "shop", "club", "team", "group", "community", "social", "chat",
+  "email", "mail", "media", "news", "press", "video", "music", "photo",
+  "photos", "pics", "art", "fun", "games", "game", "run", "wtf", "lol",
+  "one", "top", "vip", "icu", "cyou", "cfd", "sbs", "bond", "buzz", "click",
+  "fit", "plus", "guru", "ninja", "rocks", "cool", "codes", "build", "pub",
+  "box", "casa", "homes", "house", "family", "swiss", "berlin", "london",
+  "nyc", "tokyo", "paris", "amsterdam", "bzh", "cat", "gal", "eus", "scot",
+  // Reserved / private / local network suffixes
+  "local", "lan", "home", "internal", "localdomain", "corp", "intranet",
+  "private", "example", "test", "invalid", "localhost", "onion", "tailscale",
+  "mesh", "wg", "vpn", "duckdns", "nip", "sslip", "xip",
+  // Country-code TLDs (excluding common source/doc suffixes handled below)
+  "ac", "ad", "ae", "af", "ag", "al", "am", "ao", "aq", "ar", "as", "at",
+  "au", "aw", "ax", "az", "ba", "bb", "bd", "be", "bf", "bg", "bh", "bi",
+  "bj", "bm", "bn", "bo", "br", "bs", "bt", "bw", "by", "bz", "ca", "cd",
+  "cf", "cg", "ch", "ci", "ck", "cl", "cm", "cn", "cr", "cu", "cv", "cw",
+  "cx", "cy", "cz", "de", "dj", "dk", "dm", "do", "dz", "ec", "ee", "eg",
+  "er", "es", "et", "eu", "fi", "fj", "fk", "fo", "fr", "ga", "gd", "ge",
+  "gf", "gh", "gi", "gl", "gm", "gn", "gp", "gq", "gr", "gs", "gt", "gu",
+  "gw", "gy", "hk", "hm", "hn", "hr", "ht", "hu", "id", "ie", "il", "in",
+  "iq", "ir", "is", "it", "je", "jm", "jo", "jp", "ke", "kg", "kh", "ki",
+  "km", "kn", "kp", "kr", "kw", "ky", "kz", "la", "lb", "lc", "li", "lk",
+  "lr", "ls", "lt", "lu", "lv", "ma", "mc", "md", "mg", "mh", "mk", "ml",
+  "mm", "mn", "mo", "mp", "mq", "mr", "ms", "mt", "mu", "mv", "mw", "mx",
+  "my", "mz", "na", "nc", "ne", "nf", "ng", "ni", "nl", "no", "np", "nr",
+  "nu", "nz", "om", "pa", "pe", "pf", "pg", "ph", "pk", "pl", "pm", "pn",
+  "pr", "ps", "pt", "pw", "py", "qa", "re", "ro", "rs", "ru", "rw", "sa",
+  "sb", "sc", "sd", "se", "sg", "si", "sk", "sl", "sm", "sn", "sr", "ss",
+  "st", "su", "sv", "sx", "sy", "sz", "tc", "td", "tf", "tg", "th", "tj",
+  "tk", "tl", "tm", "tn", "tr", "tt", "tw", "tz", "ua", "ug", "uk", "us",
+  "uy", "uz", "va", "ve", "vg", "vi", "vn", "vu", "wf", "ye", "yt", "za",
+  "zm", "zw",
 ]);
 
 /** Common source extensions that collide with rare 2-letter ccTLDs. */
 const AMBIGUOUS_CODE_EXTS = new Set(["md", "sh", "rs", "py", "pl", "cc"]);
+
+/** Leading labels of Nix / systemd / code dotted attribute paths (never hostnames). */
+const CODE_ATTR_PREFIXES = new Set([
+  "config", "pkgs", "prev", "final", "lib", "inputs", "self", "flake", "outputs",
+  "services", "systemd", "networking", "environment", "documentation", "boot",
+  "security", "virtualisation", "users", "programs", "hardware", "nix", "nixpkgs",
+  "neo", "options", "checks", "packages", "modules", "python3", "python314",
+  "process", "fs", "path", "os", "http", "https", "console", "window", "document",
+]);
 
 const splitList = (v, re) =>
   [...new Set(String(v || "").split(",").map((x) => x.trim()).filter((x) => x && re.test(x)))];
@@ -292,8 +337,14 @@ export function redactIdentifyingDetails(text, opts = {}) {
     if (DOMAIN_ALLOWLIST.has(lower)) return match;
     const labels = lower.split(".");
     const ext = labels[labels.length - 1];
-    if (NON_TLD_FILE_EXTS.has(ext)) return match;
+    // Not a known DNS TLD -> code/Nix dotted attribute path (e.g. documentation.doc.enable).
+    if (!REAL_TLDS.has(ext)) return match;
     const prevChar = offset > 0 ? fullStr[offset - 1] : "";
+    // Code attribute paths starting with Nix/JS/systemd roots (e.g. config.services.x.id)
+    // when not a 3-label real domain ending in an unambiguous TLD.
+    if (CODE_ATTR_PREFIXES.has(labels[0]) && ext.length === 2 && !["ch", "de", "uk", "eu", "fr", "nl", "at", "us", "ca", "au"].includes(ext)) {
+      return match;
+    }
     if (AMBIGUOUS_CODE_EXTS.has(ext) && (prevChar === "/" || labels.length === 2)) {
       return match;
     }

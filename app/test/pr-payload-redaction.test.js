@@ -151,7 +151,9 @@ test("redactIdentifyingDetails preserves code filenames and flake attr paths whi
     "Edited docs/design/monitoring.md and tools/ci/commits.sh",
     "Checked nix/services/monitoring/app-down-check.nix and Cargo.toml and pr-assist.test.js",
     "Verified nix build .#checks.x86_64-linux.app-down-dedup",
-    "Secret hosts: ops.example.ch, sub.private.sh, https://mybox.sh/api",
+    "Options: documentation.doc.enable = false, environment.extraOutputsToInstall, python3.doc, services.reporter.endpoint, nix.settings.sandbox",
+    "Traceback: sphinx/search/init.py tools/static/search_scorer.js",
+    "Secret hosts: ops.example.ch, ops.heimcloud.site, damo4mf20.ch, sub.private.sh, https://mybox.sh/api",
   ].join("\n");
 
   const clean = redactIdentifyingDetails(input);
@@ -161,7 +163,15 @@ test("redactIdentifyingDetails preserves code filenames and flake attr paths whi
   assert.match(clean, /Cargo\.toml/);
   assert.match(clean, /pr-assist\.test\.js/);
   assert.match(clean, /checks\.x86_64-linux\.app-down-dedup/);
+  assert.match(clean, /documentation\.doc\.enable = false/);
+  assert.match(clean, /environment\.extraOutputsToInstall/);
+  assert.match(clean, /python3\.doc/);
+  assert.match(clean, /services\.reporter\.endpoint/);
+  assert.match(clean, /nix\.settings\.sandbox/);
+  assert.match(clean, /sphinx\/search\/init\.py/);
   assert.equal(clean.includes("ops.example.ch"), false, clean);
+  assert.equal(clean.includes("ops.heimcloud.site"), false, clean);
+  assert.equal(clean.includes("damo4mf20.ch"), false, clean);
   assert.equal(clean.includes("sub.private.sh"), false, clean);
   assert.equal(clean.includes("mybox.sh"), false, clean);
 });
